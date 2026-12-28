@@ -1,0 +1,24 @@
+# FuyaoServerScheduler 3.0.0 · Paper/Spigot/Folia 配置
+# 留空 instance-id 会自动生成 instance-<PID>；群服建议每服填写唯一值
+instance-id: ""
+mode: "enforce"
+# 留空使用系统临时目录下的 fuyao-server-scheduler；同机多个服必须指向同一目录才能互相协调
+coordination-dir: ""
+# 为系统/非 MC 进程留出的逻辑核数（只是让 MC 实例不绑到这些核，不控制其它进程）
+reserved-logical-cores: 2
+min-cores-per-instance: 1
+max-cores-per-instance: 8
+# TPS 低于阈值或 MSPT 高于阈值时，该实例直接拉满到 max-cores-per-instance
+mc-lag-tps-threshold: 18.5
+mc-lag-mspt-threshold: 45.0
+headroom-factor: 1.5
+rebalance-seconds: 4
+heartbeat-seconds: 2
+stale-seconds: 10
+# 是否允许调整当前 JVM 自身进程亲和性（macOS 自动降级为仅记录分配）
+affinity-enabled: true
+gpu:
+  enabled: true
+http:
+  port: 18990
+  bind: "127.0.0.1"

@@ -1,0 +1,8 @@
+name: FuyaoServerScheduler
+version: 3.0.0
+main: cn.mcfuyao.scheduler.bukkit.FuyaoServerSchedulerPlugin
+api-version: '1.20'
+folia-supported: true
+description: Cross-platform pure-JAR server scheduler for Paper/Spigot/Folia + Fabric/Forge/NeoForge (MC 1.20-26.4.1, Windows/Linux/macOS)
+authors: [Fuyao]
+website: https://github.com/mujiang68/better-server-scheduler
