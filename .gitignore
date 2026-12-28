@@ -1,0 +1,22 @@
+# Build outputs
+**/bin/
+**/obj/
+scheduler/publish/
+reporter/build/
+reporter/classes/
+reporter/release/
+reporter/deps/
+
+# Runtime output / local secrets
+**/logs/
+**/*.log
+scheduler/config.json
+config.json
+*.bak
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vs/
+.idea/
+.vscode/
