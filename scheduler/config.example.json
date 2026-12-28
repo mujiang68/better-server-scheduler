@@ -1,0 +1,81 @@
+{
+  "mode": "enforce",
+  "scheduleMode": "dynamic",
+  "tickMs": 1000,
+  "webPort": 18990,
+  "reportToken": "change-me-to-a-long-random-token",
+  "dynamicBorrow": true,
+  "borrowTriggerTicks": 3,
+  "borrowHoldSeconds": 20,
+  "donateIdleTicks": 4,
+  "reclaimBusyTicks": 1,
+  "borrowOverloadPct": 80,
+  "donateIdlePct": 12,
+  "donateBusyPct": 25,
+  "minBorrowUtilPct": 45,
+  "maxBorrowCores": 2,
+  "instances": [
+    {
+      "id": "lobby",
+      "name": "Lobby / Proxy",
+      "tcpPorts": [25565],
+      "udpPorts": [],
+      "jarRegex": "",
+      "weight": 1
+    },
+    {
+      "id": "survival",
+      "name": "Survival",
+      "tcpPorts": [25566],
+      "udpPorts": [],
+      "jarRegex": "",
+      "weight": 2
+    },
+    {
+      "id": "modded",
+      "name": "Modded",
+      "tcpPorts": [25567],
+      "udpPorts": [],
+      "jarRegex": "",
+      "weight": 1
+    }
+  ],
+  "groups": [
+    {
+      "name": "fallback-group",
+      "cores": [0],
+      "instances": ["lobby", "survival", "modded"],
+      "donate": true,
+      "borrow": true,
+      "priority": "normal"
+    }
+  ],
+  "gpu": {
+    "enabled": true,
+    "preferredAdapter": "",
+    "preferHighPerformance": true,
+    "maxConcurrentWorkers": 1,
+    "timeSliceSeconds": 4,
+    "highUtilPct": 85,
+    "suspendWaiting": true,
+    "workerPriority": "below_normal",
+    "workerPhysicalCores": [],
+    "workerProcessNames": ["fuyao-gpu-height", "lumenwright"],
+    "preferExecutables": []
+  },
+  "dynamic": {
+    "nonMcLogicalLadder": [2, 4, 6, 8],
+    "nonMcInitialLogical": 4,
+    "nonMcExpandTicks": 3,
+    "nonMcShrinkTicks": 4,
+    "nonMcHeadroomPct": 25,
+    "mcMinLogicalPerInstance": 1,
+    "mcMaxLogicalPerInstance": 8,
+    "mcRebalanceSeconds": 4,
+    "mcHeadroomFactor": 1.5,
+    "mcLagTpsThreshold": 18.5,
+    "mcLagMsptThreshold": 45,
+    "leaveUnboundProcessNames": ["MsMpEng", "NisSrv", "SecurityHealthService", "SgrmBroker"],
+    "nonMcIncludeProcessNames": []
+  }
+}
