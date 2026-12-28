@@ -1,20 +1,43 @@
-# Changelog
+# CHANGELOG
 
-## 2026-12-28 — 首次开源发布
+## 3.0.0 — 2026-12-28
 
-### FuyaoScheduler 1.1.3
+### 重大变更（Breaking）
 
-- 全机动态逻辑核分配：非 MC 进程池按压力在阶梯上自动升降，MC 实例独占其余逻辑核并按 CPU / TPS / MSPT 动态分配。
-- TPS < 18.5 或 MSPT > 45ms 时自动把卡顿实例拉满到单实例上限（受 MC 池总量与其他实例保底约束）。
-- **永不修改 Windows 电源计划**；只做进程亲和性、优先级、GPU 工作进程协调与本地 GPU 租约。
-- 本地面板与 API 仅监听 `127.0.0.1:18990`。
-- 开源整理：移除本机路径、实例与密钥；`config.example.json` 使用通用示例；默认配置不再写死 12 核 / 24 线程与 RX 470；自检不再强制 12C/24T，也不再要求自检时必须已有运行中的 Minecraft 实例。
-- 动态模式下 `gpu.workerPhysicalCores` 可为空（该字段只用于固定分组模式）。
-- 面板标题、副标题与 GPU 副标题改为通用文案，不再写死主机名与显卡型号。
+- **产品形态从 Windows `.exe` + 上报插件重写为纯 JAR 服务端插件/模组**。
+  - 不再需要 `FuyaoScheduler.exe`、不再需要桌面守护进程。
+  - 单一 JAR 同时包含 Paper/Spigot/Folia 插件、Fabric 模组、Forge 模组、NeoForge 模组元数据。
+  - 支持 Windows / Linux / macOS，覆盖 Minecraft 1.20 – 26.4.1。
+- 旧 `v1.1.3` 的 `scheduler/`（C# 调度器）与 `reporter/` 源码已从当前主方案移除，仅在历史 Release 保留。
 
-### FuyaoLoadReporter 2.0.1
+### 新增
 
-- 单个 JAR 支持 Paper / Spigot / Leaf / Luminol / Folia、Fabric、Forge、NeoForge，面向 Minecraft 1.20–26.4.1。
-- 通过心跳上报 TPS / MSPT / 在线人数到调度器 `/api/mc/report`。
-- 许可统一为 MIT；补全英文元数据描述。
-- 修复通用构建：NeoForge 入口改用 Java 17 注解桩编译，继续保持 Java 17 字节码；Forge 新 EventBus 适配按 Java 21 编译，无需依赖本机 Java 25 加载器。
+- **多实例协调**：共享协调目录 + 心跳文件 + `coordinator.lock` 选主；同机多个 MC 实例按实例 ID 连续切分互不重叠的逻辑核掩码。
+- **TPS/MSPT 自适应**：TPS < 18.5 或 MSPT > 45 时该实例直接拉满到 `max-cores-per-instance`；健康实例按平滑 CPU 核数 × `headroom-factor` 分配；空闲实例保底 1 核，不霸占全部核心。
+- **自身进程亲和性**：Windows JNA `SetProcessAffinityMask`，Linux JNA `sched_setaffinity` 遍历 `/proc/self/task`；`observe` / `paused` 模式；停止时恢复全核。
+- **不修改 Windows 电源计划**：继续遵守"节能不打扰"约束。
+- **显卡发现与自动开关**：Windows 注册表、Linux DRM/NVIDIA、macOS `system_profiler`；过滤虚拟/远程显示适配器；无显卡时自动关闭 GPU 项；`computeSupported=false`（纯 Java 不含原生 GPU 计算）。
+- **本机状态页/API**：`/`、`/api/state`、`/api/health`，默认 `127.0.0.1:18990`。
+- **多加载器入口**：
+  - Bukkit/Folia：`FuyaoServerSchedulerPlugin`（`api-version: 1.20`, `folia-supported: true`）
+  - Fabric：`FuyaoFabricMod`（反射 + 动态代理订阅事件，兼容 1.20–26.x）
+  - Forge：`FuyaoForgeMod` + `ForgeLegacyAdapter` + `Forge26Adapter`（旧/新 EventBus 自动探测）
+  - NeoForge：`FuyaoNeoForgeMod`（`@Mod` + 反射订阅 `ServerTickEvent`）
+- **JNA 5.14.0 内嵌**：JAR 解包打包多平台 `libjnidispatch`，运行时无需再下载。
+- **构建自测**：`cn.mcfuyao.scheduler.core.SelfTest` 检查多加载器元数据、分配算法（低 TPS 拉满/健康分配/空闲保底/掩码不重叠）、显卡发现、JNA 自身亲和性。
+- **双 JVM 独立协调自测**：两个 JVM 共用协调目录，验证选主、心跳、分配与自身亲和性（空闲实例 1 核 [0]；低 TPS 实例 2 核 [1,2]，掩码 0x6，不重叠）。
+- **GitHub Actions**：自动构建并发布 `v3.0.0` Release（仅纯 JAR 与配置文件）。
+
+### 已知限制
+
+- 纯 JAR 只能控制当前 MC JVM 自身，不能扫描/控制其它非 MC 进程；`reserved-logical-cores` 只是把预留核排除在 MC 池之外。
+- 不包含 Vulkan/OpenCL/CUDA GPU 计算内核，跑图/新区块生成无法由本 JAR 调用显卡加速。
+- macOS 仅监控记录，不能硬绑核；超过 64 逻辑核/多处理器组需额外按组处理。
+- Fabric 未安装 Fabric API 时拿不到 tick 事件（TPS 固定 20 / MSPT 0）。
+- 尚未在各版本真实服务端上逐一实机启动验证；构建与独立自测已通过，但 Forge/NeoForge/Fabric 具体版本组合请结合启动日志确认。
+
+## 1.1.3 — 2026-12-27（旧方案，历史）
+
+- Windows 专用 `FuyaoScheduler.exe`（C#/.NET 10 全机进程调度）+ `FuyaoLoadReporter-2.0.1.jar`（多加载器 TPS/MSPT/CPU 上报）。
+- 支持非 MC 进程池与 MC 实例动态核心分配、TPS 过低拉满、不改电源计划、本机 Web 面板、GPU 计数器只读探测。
+- 已被 3.0.0 纯 JAR 方案取代。

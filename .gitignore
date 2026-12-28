@@ -1,16 +1,16 @@
 # Build outputs
+plugin/build/
+plugin/release/
+plugin/deps/
+plugin/out/
 **/bin/
 **/obj/
-scheduler/publish/
-reporter/build/
-reporter/classes/
-reporter/release/
-reporter/deps/
+scheduler/
+reporter/
 
 # Runtime output / local secrets
 **/logs/
 **/*.log
-scheduler/config.json
 config.json
 *.bak
 

@@ -9,6 +9,8 @@ on:
       - 'CHANGELOG.md'
       - 'LICENSE'
       - 'assets/**'
+      - 'scheduler/**'
+      - 'reporter/**'
   workflow_dispatch:
 
 permissions:
@@ -20,36 +22,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: '21'
 
-      - name: Build FuyaoScheduler
+      - name: Fetch plugin dependencies
         shell: pwsh
-        run: ./scheduler/build.ps1 -OutDir ./out/scheduler
+        run: ./plugin/fetch-deps.ps1
 
-      - name: Fetch reporter dependencies and build
+      - name: Build pure-JAR plugin/mod and run SelfTest
         shell: pwsh
-        run: |
-          ./reporter/fetch-deps.ps1
-          ./reporter/build.ps1 -OutJar ./out/FuyaoLoadReporter-2.0.1.jar
+        run: ./plugin/build.ps1 -OutJar ./release/FuyaoServerScheduler-3.0.0.jar
 
       - name: Prepare release files
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $rel = 'release'
-          New-Item -ItemType Directory -Path $rel -Force | Out-Null
-          Copy-Item './out/scheduler/FuyaoScheduler.exe' "$rel/FuyaoScheduler.exe"
-          Copy-Item './out/scheduler/dashboard.html' "$rel/dashboard.html"
-          Copy-Item './out/scheduler/config.json' "$rel/config.example.json"
-          Copy-Item './out/FuyaoLoadReporter-2.0.1.jar' "$rel/FuyaoLoadReporter-2.0.1.jar"
-          Copy-Item './assets/icon.svg' "$rel/icon.svg"
-          $lines = Get-ChildItem $rel -File | Sort-Object Name | ForEach-Object {
+          Copy-Item './assets/icon.svg' "$rel/icon.svg" -ErrorAction SilentlyContinue
+          $lines = Get-ChildItem $rel -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
           }
@@ -58,7 +50,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: better-server-scheduler-v1.1.3
+          name: better-server-scheduler-v3.0.0
           path: release/*
 
       - name: Publish GitHub Release
@@ -66,13 +58,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = 'v1.1.3'
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v3.0.0'
           $ErrorActionPreference = 'SilentlyContinue'
           gh release view $tag *> $null
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = 'Stop'
           if (-not $exists) {
-            gh release create $tag --title "FuyaoScheduler 1.1.3 + FuyaoLoadReporter 2.0.1" --notes-file CHANGELOG.md --latest
+            gh release create $tag --title "FuyaoServerScheduler 3.0.0 (pure JAR, multi-loader)" --notes-file CHANGELOG.md --latest
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
           gh release upload $tag release/* --clobber
