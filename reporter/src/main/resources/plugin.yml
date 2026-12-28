@@ -1,7 +1,0 @@
-name: FuyaoLoadReporter
-version: 2.0.1
-main: cn.mcfuyao.reporter.bukkit.FuyaoLoadReporter
-api-version: '1.20'
-folia-supported: true
-description: Reports TPS/MSPT/player counts to FuyaoScheduler (Paper/Spigot/Folia, 1.20-26.4.1)
-authors: [Fuyao]
