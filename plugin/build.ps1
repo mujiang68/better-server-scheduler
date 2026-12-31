@@ -1,5 +1,6 @@
 param(
     [string]$OutJar = '',
+    [string]$OutJarForge = '',
     [string]$JdkBin = '',
     [string]$DepsDir = '',
     [switch]$SkipSelfTest
@@ -11,6 +12,10 @@ if ([string]::IsNullOrWhiteSpace($OutJar)) {
     $OutJar = Join-Path $root 'release\FuyaoServerScheduler-3.0.0.jar'
 }
 $OutJar = [IO.Path]::GetFullPath($OutJar)
+if ([string]::IsNullOrWhiteSpace($OutJarForge)) {
+    $OutJarForge = Join-Path $root 'release\FuyaoServerScheduler-Forge-3.0.0.jar'
+}
+$OutJarForge = [IO.Path]::GetFullPath($OutJarForge)
 if ([string]::IsNullOrWhiteSpace($DepsDir)) {
     $DepsDir = Join-Path $root 'deps'
 }
@@ -131,22 +136,51 @@ Compile $srcNeoForge "$stubClasses" '17' 'neoforge'
 # 4) Forge 新 EventBus 适配（Java 21）
 Compile $srcForge26 "$forgeNewEventBus;$forgeEventBus7" '21' 'forge26'
 
-# 将 JNA 类与各平台原生 libjnidispatch 一起打进单 JAR，运行时无需额外下载
-Push-Location $classes
-& $jar 'xf' $jnaJar | Out-Null
-Pop-Location
-if ($LASTEXITCODE -ne 0) { throw "解包 JNA 失败: $LASTEXITCODE" }
-Get-ChildItem -LiteralPath $classes -Recurse -File -Include '*.SF','*.DSA','*.RSA' | Remove-Item -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $classes 'META-INF\MANIFEST.MF') -Force -ErrorAction SilentlyContinue
+# 两个发行 JAR：
+# 1) 通用版（Bukkit/Folia + Fabric + NeoForge 20.5+）：内嵌 JNA，无 Forge 的 META-INF/mods.toml
+# 2) Forge 专版：不内嵌 JNA，使用 Forge 自带的 com.sun.jna 模块，避免 JPMS split package（Forge 26.4.1 实测需要）
+$stageUniversal = Join-Path $root 'build\stage-universal'
+$stageForge = Join-Path $root 'build\stage-forge'
+foreach ($dir in @($stageUniversal, $stageForge)) {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+}
 
-Copy-Item -Path (Join-Path $root 'src\main\resources\*') -Destination $classes -Recurse -Force
+# --- 通用版 ---
+Copy-Item -Path (Join-Path $classes '*') -Destination $stageUniversal -Recurse -Force
+Remove-Item -LiteralPath (Join-Path $stageUniversal 'cn\mcfuyao\scheduler\forge') -Recurse -Force -ErrorAction SilentlyContinue
+Push-Location $stageUniversal
+& $jar 'xf' $jnaJar | Out-Null
+$jnaExit = $LASTEXITCODE
+Pop-Location
+if ($jnaExit -ne 0) { throw "解包 JNA 失败: $jnaExit" }
+Get-ChildItem -LiteralPath $stageUniversal -Recurse -File -Include '*.SF','*.DSA','*.RSA' | Remove-Item -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $stageUniversal 'META-INF\MANIFEST.MF') -Force -ErrorAction SilentlyContinue
+Copy-Item -Path (Join-Path $root 'src\main\resources\*') -Destination $stageUniversal -Recurse -Force
+Remove-Item -LiteralPath (Join-Path $stageUniversal 'META-INF\mods.toml') -Force -ErrorAction SilentlyContinue
 
 if (Test-Path -LiteralPath $OutJar) { Remove-Item -LiteralPath $OutJar -Force }
-& $jar '--create' '--file' $OutJar '-C' $classes . | Out-Null
+& $jar '--create' '--file' $OutJar '-C' $stageUniversal . | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "jar failed: $LASTEXITCODE" }
 $item = Get-Item -LiteralPath $OutJar
 $sha = (Get-FileHash -LiteralPath $OutJar -Algorithm SHA256).Hash
 Write-Output "Built: $($item.FullName) ($($item.Length) B) SHA256=$sha"
+
+# --- Forge 专版（无 JNA，使用 Forge 自带 JNA 模块）---
+Copy-Item -Path (Join-Path $classes '*') -Destination $stageForge -Recurse -Force
+foreach ($pkg in @('bukkit', 'fabric', 'neoforge')) {
+    Remove-Item -LiteralPath (Join-Path $stageForge "cn\mcfuyao\scheduler\$pkg") -Recurse -Force -ErrorAction SilentlyContinue
+}
+Copy-Item -Path (Join-Path $root 'src\main\resources\*') -Destination $stageForge -Recurse -Force
+foreach ($f in @('plugin.yml', 'config.yml', 'fabric.mod.json', 'META-INF\neoforge.mods.toml')) {
+    Remove-Item -LiteralPath (Join-Path $stageForge $f) -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path -LiteralPath $OutJarForge) { Remove-Item -LiteralPath $OutJarForge -Force }
+& $jar '--create' '--file' $OutJarForge '-C' $stageForge . | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "jar (forge) failed: $LASTEXITCODE" }
+$itemForge = Get-Item -LiteralPath $OutJarForge
+$shaForge = (Get-FileHash -LiteralPath $OutJarForge -Algorithm SHA256).Hash
+Write-Output "Built: $($itemForge.FullName) ($($itemForge.Length) B) SHA256=$shaForge"
 
 $outDir = Split-Path -Parent $OutJar
 Copy-Item -LiteralPath (Join-Path $root 'src\main\resources\config.example.properties') -Destination (Join-Path $outDir 'config.example.properties') -Force
