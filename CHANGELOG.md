@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 3.0.0 修订 — 2026-12-31（取消 8 核上限 + SMT 拓扑识别 + 优化诊断）
+
+- **取消单实例 8 核硬上限**：`max-cores-per-instance` 默认改为 `0`（自动，不设人为上限，按 MC 池扣除其它实例保底后的可用核数动态决定）；显式 `>0` 仍可设置上限。
+- **修复自动上限下的过度分核**：CPU 饱和时只多要 1 核，不再直接拉满整个 MC 池；剩余核只给利用率确实高于 85% 的实例，空闲实例不会被塞一堆核。
+- **物理核 / SMT 超线程拓扑识别**：新增 `CpuTopology`，Linux 读取 `/sys/devices/system/cpu/cpuX/topology/thread_siblings_list`，识别物理核数量、是否启用 SMT；分配时先给每个物理核分主线程，再分 SMT 兄弟线程，避免把同一物理核的两个线程拆给不同实例或误当独立物理核。X99（E5-2696 v3，18 物理核 36 线程）自测识别正确。
+- **安全默认 `require-topology=true`**：Windows/macOS 目前未实现拓扑检测（Linux 支持），`require-topology=true` 时未识别拓扑会跳过 CPU 硬绑核并输出警告；README / Release 明确提示：无法确认是否多线程核心时不要使用硬绑核优化，可用 `mode: observe` 仅记录。
+- **优化诊断能力**：心跳 / `/api/state` / 状态页新增堆内存（`heapUsedMb` / `heapMaxMb`）、GC 暂停（`gcPauseMsPerSec`）、瓶颈分类（`bottleneck`：GC/内存压力、CPU 饱和、单线程/插件/IO、健康待补核、正常）以及 `topologyDetected` / `physicalCores` / `smtEnabled` / `topologyDetail`。
+- **Linux 构建脚本**：新增 `plugin/build-linux.sh`，在无 PowerShell 的 Linux 机器上编译并打包通用版 + Forge 专版双 JAR 并运行 SelfTest。
+- **SelfTest 扩展**：覆盖默认 auto-max（低 TPS 实例可拿到 MC 池扣保底后的全部剩余核）、显式 max=8 兼容用例、CPU 拓扑识别与排序。
+- **实机验证**：X99 Ubuntu 24.04 上 7 个 Bukkit 服（登录/生电/无规则/空岛/雪峰/创造/国战）在 0 人在线时重启加载，Linux 拓扑识别为 18 物理核 / 36 逻辑核、SMT=true；`/api/state` 已输出 `topologyDetected/physicalCores/smtEnabled/bottleneck`。修正过度分核的最终 JAR 已写入磁盘，运行中实例将在下次重启时加载。
+
 ## 3.0.0 修订 — 2026-12-31
 
 - **修复 Forge 26.4.1 启动失败**：通用版内嵌 JNA 会让 Forge 的 JPMS 模块层出现 `Modules fuyaoserverscheduler and com.sun.jna export package com.sun.jna.ptr`。
