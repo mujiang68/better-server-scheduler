@@ -33,6 +33,8 @@ public final class SchedulerConfig {
     public final int heartbeatSeconds;
     public final int staleSeconds;
     public final boolean affinityEnabled;
+    /** 未识别 CPU 物理核/SMT 拓扑时是否拒绝硬绑核（默认 true，防止多线程核心被误绑）。 */
+    public final boolean requireTopology;
     public final boolean gpuEnabled;
     public final int httpPort;
     public final String httpBind;
@@ -41,7 +43,7 @@ public final class SchedulerConfig {
                             int reservedLogicalCores, int minCoresPerInstance, int maxCoresPerInstance,
                             double lagTpsThreshold, double lagMsptThreshold, double headroomFactor,
                             int rebalanceSeconds, int heartbeatSeconds, int staleSeconds,
-                            boolean affinityEnabled, boolean gpuEnabled,
+                            boolean affinityEnabled, boolean requireTopology, boolean gpuEnabled,
                             int httpPort, String httpBind) {
         String id = instanceId == null ? "" : instanceId.trim();
         if (id.isEmpty()) {
@@ -58,7 +60,8 @@ public final class SchedulerConfig {
         this.coordinationDir = dir;
         this.reservedLogicalCores = Math.max(0, reservedLogicalCores);
         int min = Math.max(1, minCoresPerInstance);
-        int max = Math.max(min, maxCoresPerInstance);
+        // max <= 0 表示自动（不设人为上限，按 MC 池可用核数动态决定）
+        int max = maxCoresPerInstance <= 0 ? 0 : Math.max(min, maxCoresPerInstance);
         this.minCoresPerInstance = min;
         this.maxCoresPerInstance = max;
         this.lagTpsThreshold = clampDouble(lagTpsThreshold, 0.1, 20.0, 18.5);
@@ -68,6 +71,7 @@ public final class SchedulerConfig {
         this.heartbeatSeconds = Math.max(1, Math.min(10, heartbeatSeconds));
         this.staleSeconds = Math.max(5, Math.min(120, staleSeconds));
         this.affinityEnabled = affinityEnabled;
+        this.requireTopology = requireTopology;
         this.gpuEnabled = gpuEnabled;
         this.httpPort = Math.max(0, Math.min(65535, httpPort));
         String bind = httpBind == null ? "" : httpBind.trim();
@@ -88,7 +92,7 @@ public final class SchedulerConfig {
         String dir = map.getOrDefault("coordinationdir", "");
         int reserved = parseInt(map.get("reservedlogicalcores"), parseInt(map.get("reservedcores"), 2));
         int min = parseInt(map.get("mincoresperinstance"), parseInt(map.get("mincores"), 1));
-        int max = parseInt(map.get("maxcoresperinstance"), parseInt(map.get("maxcores"), 8));
+        int max = parseInt(map.get("maxcoresperinstance"), parseInt(map.get("maxcores"), 0));
         double lagTps = parseDouble(map.get("mclagtpsthreshold"), parseDouble(map.get("lagtpsthreshold"), 18.5));
         double lagMspt = parseDouble(map.get("mclagmsptthreshold"), parseDouble(map.get("lagmsptthreshold"), 45.0));
         double headroom = parseDouble(map.get("headroomfactor"), 1.5);
@@ -96,11 +100,12 @@ public final class SchedulerConfig {
         int heartbeat = parseInt(map.get("heartbeatseconds"), 2);
         int stale = parseInt(map.get("staleseconds"), 10);
         boolean affinity = parseBool(map.get("affinityenabled"), true);
+        boolean requireTopology = parseBool(map.get("requiretopology"), true);
         boolean gpu = parseBool(map.get("gpuenabled"), true);
         int httpPort = parseInt(map.get("httpport"), 18990);
         String httpBind = map.getOrDefault("httpbind", "127.0.0.1");
         return new SchedulerConfig(id, mode, dir, reserved, min, max, lagTps, lagMspt, headroom,
-                rebalance, heartbeat, stale, affinity, gpu, httpPort, httpBind);
+                rebalance, heartbeat, stale, affinity, requireTopology, gpu, httpPort, httpBind);
     }
 
     /** 模组加载器（Fabric/Forge/NeoForge）配置读取；可用系统属性覆盖部分字段。 */
@@ -142,7 +147,8 @@ public final class SchedulerConfig {
                     + "coordination-dir=\n"
                     + "reserved-logical-cores=2\n"
                     + "min-cores-per-instance=1\n"
-                    + "max-cores-per-instance=8\n"
+                    + "# 0=自动（不设 8 核上限；按 MC 池扣除其它实例保底后可用核数动态决定），>0 为显式上限\n"
+                    + "max-cores-per-instance=0\n"
                     + "mc-lag-tps-threshold=18.5\n"
                     + "mc-lag-mspt-threshold=45.0\n"
                     + "headroom-factor=1.5\n"
@@ -150,6 +156,8 @@ public final class SchedulerConfig {
                     + "heartbeat-seconds=2\n"
                     + "stale-seconds=10\n"
                     + "affinity-enabled=true\n"
+                    + "# 未识别物理核/SMT 拓扑时拒绝硬绑核（true 安全；仅当你确认不是多线程核心时才改为 false）\n"
+                    + "require-topology=true\n"
                     + "gpu.enabled=true\n"
                     + "http.port=18990\n"
                     + "http.bind=127.0.0.1\n";

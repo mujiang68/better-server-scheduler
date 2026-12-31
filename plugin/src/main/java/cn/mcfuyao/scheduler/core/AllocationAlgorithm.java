@@ -51,11 +51,18 @@ public final class AllocationAlgorithm {
 
     public static Allocation compute(List<NodeStats> rawNodes, int totalLogical, int reservedCfg,
                                      SchedulerConfig cfg, Map<String, Double> smoothedState) {
+        return compute(rawNodes, totalLogical, reservedCfg, cfg, smoothedState, null);
+    }
+
+    public static Allocation compute(List<NodeStats> rawNodes, int totalLogical, int reservedCfg,
+                                     SchedulerConfig cfg, Map<String, Double> smoothedState,
+                                     List<Integer> poolOrder) {
         int total = Math.max(1, Math.min(64, totalLogical));
         int reserved = Math.max(0, Math.min(total - 1, reservedCfg));
         int poolSize = total - reserved;
         int minCores = Math.max(1, cfg.minCoresPerInstance);
-        int maxCores = Math.max(minCores, cfg.maxCoresPerInstance);
+        // maxCoresPerInstance <= 0 表示自动：不设 8 核等人为上限，由 MC 池大小与其它实例保底自然约束
+        int maxCores = cfg.maxCoresPerInstance <= 0 ? poolSize : Math.min(poolSize, Math.max(minCores, cfg.maxCoresPerInstance));
         Allocation out = new Allocation(total, reserved, poolSize);
 
         List<NodeStats> nodes = new ArrayList<>();
@@ -107,7 +114,8 @@ public final class AllocationAlgorithm {
             boolean saturated = node.currentAssigned > 0 && node.currentAssigned < maxCores
                     && s >= node.currentAssigned * 0.88 - 0.05;
             if (saturated && !lag) {
-                desired = maxCores;
+                // 饱和时只多要一点（至少当前核数+1），不再直接拉满到最大上限，避免自动上限时一口吃光 MC 池
+                desired = Math.max(desired, Math.min(maxCores, node.currentAssigned + 1));
                 reason = String.format(Locale.ROOT, "CPU饱和(当前%d核)", node.currentAssigned);
             }
             desired = Math.max(minCores, Math.min(maxCores, desired));
@@ -161,19 +169,31 @@ public final class AllocationAlgorithm {
                     bestDesired = out.desired.get(node.id);
                 }
             }
-            if (best == null || bestUtil <= 0.25) break;
+            // 只有真的接近吃满已分核数（>85%）才加核，避免空闲实例被塞一堆核心
+            if (best == null || bestUtil <= 0.85) break;
             out.counts.put(best.id, out.counts.get(best.id) + 1);
             spare--;
         }
 
-        // 5) 按实例 ID 稳定顺序切分 MC 池连续逻辑核，互不重叠
+        // 5) 按实例 ID 稳定顺序切分 MC 池逻辑核，互不重叠（优先使用拓扑排序：物理核主线程先于 SMT 兄弟线程）
+        List<Integer> order = null;
+        if (poolOrder != null && poolOrder.size() >= poolSize) {
+            boolean[] seen = new boolean[64];
+            boolean ok = true;
+            for (int i = 0; i < poolSize; i++) {
+                Integer cpu = poolOrder.get(i);
+                if (cpu == null || cpu < 0 || cpu >= total || seen[cpu]) { ok = false; break; }
+                seen[cpu] = true;
+            }
+            if (ok) order = poolOrder;
+        }
         int pos = 0;
         for (NodeStats node : nodes) {
             int cnt = Math.min(out.counts.get(node.id), Math.max(0, poolSize - pos));
             List<Integer> cpus = new ArrayList<>();
             long mask = 0;
             for (int i = 0; i < cnt; i++) {
-                int cpu = pos + i;
+                int cpu = order != null ? order.get(pos + i) : pos + i;
                 cpus.add(cpu);
                 mask |= (1L << cpu);
             }
