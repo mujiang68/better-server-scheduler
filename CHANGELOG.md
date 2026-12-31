@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 3.0.0 修订 — 2026-12-31
+
+- **修复 Forge 26.4.1 启动失败**：通用版内嵌 JNA 会让 Forge 的 JPMS 模块层出现 `Modules fuyaoserverscheduler and com.sun.jna export package com.sun.jna.ptr`。
+  - 新增 `FuyaoServerScheduler-Forge-3.0.0.jar`（不含 JNA，使用 Forge 自带 JNA 模块，只含 `META-INF/mods.toml` 与 Forge/core 类）。
+  - 通用版 `FuyaoServerScheduler-3.0.0.jar` 移除 `META-INF/mods.toml` 与 Forge 类，供 Paper/Spigot/Folia、Fabric、NeoForge 20.5+ 使用。
+- **实机验证**：在 MSLX 三个模组测试实例上通过：
+  - Fabric 1.20.1：`fuyaoserverscheduler 3.0.0` 加载，tick 事件注册 `tickStart=true tickEnd=true players=true`。
+  - Forge 26.4.1：Forge 专版加载，调度状态显示 `platform=Forge`。
+  - NeoForge 26.4.1：通用版加载，调度状态显示 `platform=NeoForge`。
+  - 三个实例同时运行时共享协调者，分配核心互不重叠（如 0x1 / 0x6 / 0x8），其他系统进程亲和性保持全核 `0xFFFFFFFFF`。
+- **构建**：`build.ps1` 一次产出通用版与 Forge 专版两个 JAR；SelfTest 改为检查通用版不含 `mods.toml`。
+- **发布注意**：`v3.0.0` Release 更新为同时上传两个 JAR；Forge 用户必须下载 `-Forge` 文件。
+
 ## 3.0.0 — 2026-12-28
 
 ### 重大变更（Breaking）
@@ -25,7 +38,6 @@
   - NeoForge：`FuyaoNeoForgeMod`（`@Mod` + 反射订阅 `ServerTickEvent`）
 - **JNA 5.14.0 内嵌**：JAR 解包打包多平台 `libjnidispatch`，运行时无需再下载。
 - **构建自测**：`cn.mcfuyao.scheduler.core.SelfTest` 检查多加载器元数据、分配算法（低 TPS 拉满/健康分配/空闲保底/掩码不重叠）、显卡发现、JNA 自身亲和性。
-- **双 JVM 独立协调自测**：两个 JVM 共用协调目录，验证选主、心跳、分配与自身亲和性（空闲实例 1 核 [0]；低 TPS 实例 2 核 [1,2]，掩码 0x6，不重叠）。
 - **GitHub Actions**：自动构建并发布 `v3.0.0` Release（仅纯 JAR 与配置文件）。
 
 ### 已知限制
