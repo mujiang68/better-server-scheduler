@@ -25,8 +25,10 @@ public final class SelfTest {
             System.out.println("resource META-INF/mods.toml (Forge 专版独立发布) = "
                     + (SelfTest.class.getClassLoader().getResource("META-INF/mods.toml") != null));
 
-            // 2) 低 TPS 的实例拉满，另一个 CPU 很低的实例保持保底 1 核，核心不重叠
-            SchedulerConfig cfg = SchedulerConfig.fromProperties(new HashMap<>(), "selftest");
+            // 2) 显式 max=8 的兼容用例：低 TPS 的实例拉满 8，另一个 CPU 很低的实例保持保底 1 核，核心不重叠
+            Map<String, String> capProps = new HashMap<>();
+            capProps.put("max-cores-per-instance", "8");
+            SchedulerConfig cfg = SchedulerConfig.fromProperties(capProps, "selftest");
             Map<String, Double> smooth = new HashMap<>();
             List<AllocationAlgorithm.NodeStats> nodes = new ArrayList<>();
             nodes.add(new AllocationAlgorithm.NodeStats("alpha", 20.0, 10.0, 0.2, 1));
@@ -41,6 +43,28 @@ public final class SelfTest {
             ok &= expect(a.counts.get("beta") == 8, "lagging beta gets 8 cores");
             ok &= expect((a.masks.get("alpha") & a.masks.get("beta")) == 0L, "masks do not overlap");
             ok &= expect(a.cores.get("beta").size() == 8 && a.cores.get("beta").get(0) == 1, "beta gets contiguous cores 1..8");
+
+            // 2b) 默认 max=0 自动：不设 8 核上限，lagging 实例吃满 MC 池剩余核（10-1=9）
+            Map<String, String> autoProps = new HashMap<>();
+            SchedulerConfig autoCfg = SchedulerConfig.fromProperties(autoProps, "selftest");
+            smooth.clear();
+            nodes.clear();
+            nodes.add(new AllocationAlgorithm.NodeStats("alpha", 20.0, 10.0, 0.2, 1));
+            nodes.add(new AllocationAlgorithm.NodeStats("beta", 12.0, 20.0, 0.3, 1));
+            AllocationAlgorithm.Allocation au = AllocationAlgorithm.compute(nodes, 12, 2, autoCfg, smooth);
+            System.out.println("auto-max case: alpha=" + au.counts.get("alpha") + " beta=" + au.counts.get("beta")
+                    + " masks=" + AffinityController.hex(au.masks.get("alpha")) + "/" + AffinityController.hex(au.masks.get("beta")));
+            ok &= expect(autoCfg.maxCoresPerInstance == 0, "default max is auto(0)");
+            ok &= expect(au.counts.get("alpha") == 1, "auto-max idle alpha keeps 1 core");
+            ok &= expect(au.counts.get("beta") == 9, "auto-max lagging beta gets pool-minus-min (9) cores");
+            ok &= expect((au.masks.get("alpha") & au.masks.get("beta")) == 0L, "auto-max masks do not overlap");
+
+            // 2c) CPU 拓扑识别（Linux 读 sysfs；其它平台应标记未识别并退化为顺序）
+            CpuTopology topo = CpuTopology.detect(PlatformInfo.os(), PlatformInfo.logicalCores());
+            java.util.List<Integer> order = topo.orderedPoolCpus(Math.max(1, Math.min(16, PlatformInfo.logicalCores())));
+            System.out.println("topology: detected=" + topo.detected + " physical=" + topo.physicalCores
+                    + " smt=" + topo.smt + " order=" + order + " detail=" + topo.detail);
+            ok &= expect(order.size() == Math.max(1, Math.min(16, PlatformInfo.logicalCores())), "topology order size matches pool");
 
             // 3) 两个健康实例按 CPU 需求分配，总和不超池，核心不重叠
             smooth.clear();

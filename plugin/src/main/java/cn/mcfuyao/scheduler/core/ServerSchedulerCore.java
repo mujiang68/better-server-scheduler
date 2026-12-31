@@ -56,6 +56,7 @@ public final class ServerSchedulerCore {
     private final Path coordLockFile;
     private final AffinityController affinity;
     private final GpuDetector.Result gpu;
+    private final CpuTopology topology;
     private final ScheduledExecutorService executor;
     private final Map<String, Double> smoothed = new HashMap<>();
     private final long startedAtMs = System.currentTimeMillis();
@@ -72,6 +73,7 @@ public final class ServerSchedulerCore {
     private long lastHttpAttemptMs;
     private boolean warnedApplyFail;
     private boolean warnedUnsupportedAffinity;
+    private boolean warnedTopology;
     private boolean warnedLockFail;
     private long lastTickErrorMs;
 
@@ -83,6 +85,11 @@ public final class ServerSchedulerCore {
     private volatile double systemCpuLoad;
     private volatile long memoryUsedMb;
     private volatile long memoryTotalMb;
+    private volatile long heapUsedMb;
+    private volatile long heapMaxMb;
+    private volatile double gcPauseMsPerSec;
+    private long lastGcTimeMs = -1L;
+    private long lastGcSampleMs = -1L;
     private volatile String assignedCoresText = "";
     private volatile String assignedMaskHex = "0x0";
     private volatile int assignedCount;
@@ -109,6 +116,7 @@ public final class ServerSchedulerCore {
         this.coordLockFile = dataDir.resolve("coordinator.lock");
         this.affinity = new AffinityController(PlatformInfo.os(), PlatformInfo.logicalCores());
         this.gpu = GpuDetector.detect(cfg.gpuEnabled);
+        this.topology = CpuTopology.detect(PlatformInfo.os(), PlatformInfo.logicalCores());
         this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "FuyaoServerScheduler-" + safeId);
             t.setDaemon(true);
@@ -139,6 +147,8 @@ public final class ServerSchedulerCore {
         info("v" + SchedulerConfig.VERSION + " 启动：实例=" + instanceId + " 平台=" + platform + " 模式=" + cfg.mode);
         info("系统=" + PlatformInfo.osDisplayName() + " (" + PlatformInfo.arch() + ") 逻辑核=" + PlatformInfo.logicalCores()
                 + " Java=" + PlatformInfo.javaVersion());
+        info("CPU 拓扑：" + topology.detail + "；物理核=" + topology.physicalCores
+                + " SMT=" + (topology.smt ? "是" : "否") + " 检测=" + (topology.detected ? "成功" : "未识别"));
         info("亲和性=" + (affinity.isSupported() ? affinity.detail() : "不支持/降级: " + affinity.detail())
                 + "；协调目录=" + dataDir);
         if (!cfg.gpuEnabled) {
@@ -257,6 +267,43 @@ public final class ServerSchedulerCore {
             memoryTotalMb = total / 1048576L;
             memoryUsedMb = Math.max(0, total - free) / 1048576L;
         }
+        try {
+            java.lang.management.MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+            heapUsedMb = Math.max(0, heap.getUsed()) / 1048576L;
+            heapMaxMb = Math.max(0, heap.getMax()) / 1048576L;
+            long gcTime = 0L;
+            for (java.lang.management.GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+                long t = gc.getCollectionTime();
+                if (t > 0) gcTime += t;
+            }
+            long sampleNow = System.currentTimeMillis();
+            if (lastGcTimeMs >= 0 && lastGcSampleMs > 0 && sampleNow > lastGcSampleMs) {
+                long deltaMs = Math.max(0L, gcTime - lastGcTimeMs);
+                double seconds = (sampleNow - lastGcSampleMs) / 1000.0;
+                if (seconds > 0.1) gcPauseMsPerSec = Math.max(0.0, Math.min(60000.0, deltaMs / seconds));
+            }
+            if (gcTime >= 0) lastGcTimeMs = gcTime;
+            lastGcSampleMs = sampleNow;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private String bottleneck() {
+        boolean lag = tps < cfg.lagTpsThreshold || mspt > cfg.lagMsptThreshold;
+        double cpuPerCore = assignedCount > 0 ? processCpuCores / assignedCount : 0;
+        if (lag) {
+            if (gcPauseMsPerSec >= 50.0) {
+                return String.format(Locale.ROOT, "GC/内存压力（GC %.0fms/s，堆 %d/%dMB）", gcPauseMsPerSec, heapUsedMb, heapMaxMb);
+            }
+            if (assignedCount > 0 && cpuPerCore >= 0.85) {
+                return String.format(Locale.ROOT, "CPU 饱和（已占 %.0f%% 分配核）", Math.min(100.0, cpuPerCore * 100.0));
+            }
+            return "单线程/插件/IO 或尚未吃满已分配核";
+        }
+        if (desiredCount > assignedCount) {
+            return "健康，等待协调者补核";
+        }
+        return "正常";
     }
 
     private void writeHeartbeat() {
@@ -289,6 +336,13 @@ public final class ServerSchedulerCore {
         p.setProperty("gpuAvailable", String.valueOf(gpu.available));
         p.setProperty("gpuAdapters", String.join(" | ", gpu.adapters));
         p.setProperty("gpuComputeSupported", "false");
+        p.setProperty("topologyDetected", String.valueOf(topology.detected));
+        p.setProperty("physicalCores", String.valueOf(topology.physicalCores));
+        p.setProperty("smtEnabled", String.valueOf(topology.smt));
+        p.setProperty("heapUsedMb", String.valueOf(heapUsedMb));
+        p.setProperty("heapMaxMb", String.valueOf(heapMaxMb));
+        p.setProperty("gcPauseMsPerSec", format(gcPauseMsPerSec, 2));
+        p.setProperty("bottleneck", bottleneck());
         p.setProperty("coordinator", String.valueOf(coordinatorLock != null));
         p.setProperty("updatedAt", String.valueOf(System.currentTimeMillis()));
         writePropertiesAtomic(heartbeatFile, p);
@@ -348,7 +402,9 @@ public final class ServerSchedulerCore {
         for (NodeSnapshot n : active) {
             raw.add(new AllocationAlgorithm.NodeStats(n.id, n.tps, n.mspt, n.cpuCores, n.assignedCount));
         }
-        AllocationAlgorithm.Allocation alloc = AllocationAlgorithm.compute(raw, total, cfg.reservedLogicalCores, cfg, smoothed);
+        int poolForOrder = Math.max(1, total - Math.max(0, Math.min(total - 1, cfg.reservedLogicalCores)));
+        List<Integer> poolOrder = topology.orderedPoolCpus(poolForOrder);
+        AllocationAlgorithm.Allocation alloc = AllocationAlgorithm.compute(raw, total, cfg.reservedLogicalCores, cfg, smoothed, poolOrder);
 
         long gen = Math.max(now, lastAppliedGeneration + 1);
         StringBuilder sig = new StringBuilder();
@@ -406,6 +462,16 @@ public final class ServerSchedulerCore {
         }
         if (!cfg.affinityEnabled) {
             currentAffinityHex = "disabled";
+            return;
+        }
+        if (cfg.requireTopology && !topology.detected) {
+            if (affinity.wasApplied()) affinity.restore();
+            currentAffinityHex = "topology-unknown";
+            if (!warnedTopology) {
+                warnedTopology = true;
+                warn("CPU 物理核/SMT 拓扑未识别（" + topology.detail + "），为防多线程核心被错误绑核已跳过硬绑核；"
+                        + "若确认不是多线程核心可设 require-topology=false");
+            }
             return;
         }
         if (!affinity.isSupported()) {
@@ -580,6 +646,10 @@ public final class ServerSchedulerCore {
         num(sb, "logicalCores", total).append(",");
         num(sb, "reservedLogicalCores", reserved).append(",");
         num(sb, "mcPoolLogical", total - reserved).append(",");
+        field(sb, "topologyDetected", topology.detected).append(",");
+        num(sb, "physicalCores", topology.physicalCores).append(",");
+        field(sb, "smtEnabled", topology.smt).append(",");
+        field(sb, "topologyDetail", topology.detail).append(",");
         field(sb, "affinitySupported", affinity.isSupported()).append(",");
         field(sb, "affinityDetail", affinity.detail()).append(",");
         field(sb, "currentAffinityHex", currentAffinityHex).append(",");
@@ -596,6 +666,10 @@ public final class ServerSchedulerCore {
         num(sb, "systemCpuLoadPct", round(systemCpuLoad * 100.0, 1)).append(",");
         num(sb, "memoryUsedMb", memoryUsedMb).append(",");
         num(sb, "memoryTotalMb", memoryTotalMb).append(",");
+        num(sb, "heapUsedMb", heapUsedMb).append(",");
+        num(sb, "heapMaxMb", heapMaxMb).append(",");
+        num(sb, "gcPauseMsPerSec", round(gcPauseMsPerSec, 2)).append(",");
+        field(sb, "bottleneck", bottleneck()).append(",");
         field(sb, "coordinator", coordinatorLock != null).append(",");
         field(sb, "coordinationDir", dataDir.toString()).append(",");
         sb.append("\"gpu\":{");
