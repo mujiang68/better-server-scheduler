@@ -33,7 +33,7 @@ jobs:
 
       - name: Build pure-JAR plugin/mod and run SelfTest
         shell: pwsh
-        run: ./plugin/build.ps1 -OutJar ./release/FuyaoServerScheduler-3.0.0.jar
+        run: ./plugin/build.ps1 -OutJar ./release/FuyaoServerScheduler-3.0.0.jar -OutJarForge ./release/FuyaoServerScheduler-Forge-3.0.0.jar
 
       - name: Prepare release files
         shell: pwsh

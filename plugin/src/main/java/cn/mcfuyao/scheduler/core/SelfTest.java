@@ -16,12 +16,14 @@ public final class SelfTest {
             System.out.println("OS=" + PlatformInfo.osKey() + " (" + PlatformInfo.osDisplayName() + ", " + PlatformInfo.arch()
                     + ") logicalCores=" + PlatformInfo.logicalCores() + " java=" + PlatformInfo.javaVersion());
 
-            // 1) 多加载器元数据
-            for (String res : new String[]{"plugin.yml", "fabric.mod.json", "META-INF/mods.toml", "META-INF/neoforge.mods.toml", "config.yml"}) {
+            // 1) 多加载器元数据（通用版不含 Forge 的 mods.toml，Forge 用单独的不含 JNA 的专版 JAR）
+            for (String res : new String[]{"plugin.yml", "fabric.mod.json", "META-INF/neoforge.mods.toml", "config.yml"}) {
                 boolean present = SelfTest.class.getClassLoader().getResource(res) != null;
                 System.out.println("resource " + res + " = " + present);
                 if (!present) ok = false;
             }
+            System.out.println("resource META-INF/mods.toml (Forge 专版独立发布) = "
+                    + (SelfTest.class.getClassLoader().getResource("META-INF/mods.toml") != null));
 
             // 2) 低 TPS 的实例拉满，另一个 CPU 很低的实例保持保底 1 核，核心不重叠
             SchedulerConfig cfg = SchedulerConfig.fromProperties(new HashMap<>(), "selftest");
