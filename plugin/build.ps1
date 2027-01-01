@@ -9,11 +9,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 if ([string]::IsNullOrWhiteSpace($OutJar)) {
-    $OutJar = Join-Path $root 'release\FuyaoServerScheduler-3.0.0.jar'
+    $OutJar = Join-Path $root 'release\FuyaoServerScheduler-3.0.6.jar'
 }
 $OutJar = [IO.Path]::GetFullPath($OutJar)
 if ([string]::IsNullOrWhiteSpace($OutJarForge)) {
-    $OutJarForge = Join-Path $root 'release\FuyaoServerScheduler-Forge-3.0.0.jar'
+    $OutJarForge = Join-Path $root 'release\FuyaoServerScheduler-Forge-3.0.6.jar'
 }
 $OutJarForge = [IO.Path]::GetFullPath($OutJarForge)
 if ([string]::IsNullOrWhiteSpace($DepsDir)) {

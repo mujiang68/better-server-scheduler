@@ -67,8 +67,8 @@ compile 17 "$STUB_CLASSES:$FORGE1201:$EB6:$JNA" "forge-legacy" "$FORGE_ENTRY" "$
 compile 17 "$STUB_CLASSES" "neoforge" "$NEOFORGE"
 compile 21 "$FORGE_NEW:$EB7" "forge26" "$FORGE26"
 
-OUT_JAR="$OUT_DIR/FuyaoServerScheduler-3.0.0.jar"
-OUT_FORGE="$OUT_DIR/FuyaoServerScheduler-Forge-3.0.0.jar"
+OUT_JAR="$OUT_DIR/FuyaoServerScheduler-3.0.6.jar"
+OUT_FORGE="$OUT_DIR/FuyaoServerScheduler-Forge-3.0.6.jar"
 UNIV="$BUILD/stage-universal"
 FORGESTAGE="$BUILD/stage-forge"
 rm -rf "$UNIV" "$FORGESTAGE"; mkdir -p "$UNIV" "$FORGESTAGE"
