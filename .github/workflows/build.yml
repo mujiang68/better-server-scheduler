@@ -1,16 +1,6 @@
 name: Build release artifacts
 
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - 'dist/**'
-      - 'README*'
-      - 'CHANGELOG.md'
-      - 'LICENSE'
-      - 'assets/**'
-      - 'scheduler/**'
-      - 'reporter/**'
   workflow_dispatch:
 
 permissions:
@@ -21,55 +11,4 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Fetch plugin dependencies
-        shell: pwsh
-        run: ./plugin/fetch-deps.ps1
-
-      - name: Build pure-JAR plugin/mod and run SelfTest
-        shell: pwsh
-        run: ./plugin/build.ps1 -OutJar ./release/FuyaoServerScheduler-3.0.0.jar -OutJarForge ./release/FuyaoServerScheduler-Forge-3.0.0.jar
-
-      - name: Prepare release files
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $rel = 'release'
-          Copy-Item './assets/icon.svg' "$rel/icon.svg" -ErrorAction SilentlyContinue
-          $lines = Get-ChildItem $rel -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
-            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$h  $($_.Name)"
-          }
-          $lines | Set-Content "$rel/SHA256SUMS.txt" -Encoding ascii
-          Get-ChildItem $rel | Select-Object Name, Length | Format-Table -AutoSize
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: better-server-scheduler-v3.0.0
-          path: release/*
-
-      - name: Publish GitHub Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = 'v3.0.0'
-          $ErrorActionPreference = 'SilentlyContinue'
-          gh release view $tag *> $null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = 'Stop'
-          if (-not $exists) {
-            gh release create $tag --title "FuyaoServerScheduler 3.0.0 (pure JAR, multi-loader)" --notes-file CHANGELOG.md --latest
-            if ($LASTEXITCODE -ne 0) { exit 1 }
-          } else {
-            gh release edit $tag --title "FuyaoServerScheduler 3.0.0 (pure JAR, multi-loader)" --notes-file CHANGELOG.md
-            if ($LASTEXITCODE -ne 0) { exit 1 }
-          }
-          gh release upload $tag release/* --clobber
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - run: echo 'Waiting for 3.0.6 source update'
