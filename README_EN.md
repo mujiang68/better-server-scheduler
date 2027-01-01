@@ -1,95 +1,56 @@
-# FuyaoServerScheduler 3.0.0
+# FuyaoServerScheduler 3.0.6
 
-A **pure-JAR** Minecraft server scheduler / optimization plugin & mod for **Paper/Spigot/Folia, Fabric, Forge and NeoForge**, supporting **Windows, Linux and macOS**, covering Minecraft **1.20 – 26.4.1**.
-
-No `.exe`, no separate desktop program, never modifies Windows power plans. Drop the same JAR into `plugins/` or `mods/`.
+Pure-JAR Minecraft server CPU scheduler plugin/mod for Paper/Spigot/Folia, Fabric, Forge and NeoForge. Multiple server instances on one machine coordinate through a shared directory and dynamically allocate logical CPU cores (dedicated cores, chunk-generation boost, tight-machine borrowing and oversubscription fallback). No executable, no desktop app, no power-plan changes, and no control over non-MC processes.
 
 Repository: <https://github.com/mujiang68/better-server-scheduler>
 
-## Multi-threaded / SMT core warning (important)
+## Two JARs
 
-- **Linux**: the plugin reads `/sys/devices/system/cpu/cpuX/topology/thread_siblings_list` to detect physical cores and SMT sibling threads. Allocation prefers one primary thread per physical core first, then SMT siblings, so two threads of the same physical core are not treated as two physical cores.
-- **Windows / macOS**: physical-core / SMT topology detection is **not implemented yet**. With the default `require-topology: true`, CPU affinity is skipped with a warning when topology is unknown, to prevent pinning a multi-threaded CPU onto too few threads.
-- **If you cannot confirm whether your CPU uses multi-threaded cores (SMT/hyper-threading), do not use the hard CPU-affinity optimization.** Keep `mode: observe` (record only) or `require-topology: true` so the plugin skips affinity automatically. Only set `require-topology: false` explicitly if you know the CPU has no SMT and accept the risk.
+- `FuyaoServerScheduler-3.0.6.jar` — Paper/Spigot/Folia, Fabric, NeoForge 20.5+ (universal build with embedded JNA 5.14.0)
+- `FuyaoServerScheduler-Forge-3.0.6.jar` — Forge 1.20–26.4.1 (Forge-specific build without embedded JNA)
 
-## Scope and honest boundaries
+Forge users must use the `-Forge` JAR to avoid a JPMS split-package conflict with Forge's bundled JNA.
 
-This is a **server JAR plugin/mod**, not an OS-level Windows process scheduler.
+## Key behavior
 
-| Capability | Status |
-| --- | --- |
-| Collect per-instance TPS / MSPT / own CPU / memory / heap / GC / player count | Yes |
-| Coordinate logical-core allocation across multiple MC instances on the same machine; add cores when TPS/MSPT is low | Yes |
-| Remove the old hard 8-core cap (`max-cores-per-instance: 0` = auto) | Yes |
-| Detect physical cores / SMT topology (Linux sysfs) and allocate primaries before siblings | Yes (Linux); Windows/macOS topology unknown → affinity skipped by default |
-| Set affinity of the **current MC JVM process** (Windows / Linux) | Yes (JNA), subject to `require-topology` |
-| macOS | Monitoring/allocation records only, no hard affinity |
-| Reserve logical cores for other processes (excluded from the MC pool) | Yes |
-| GC / heap metrics and bottleneck diagnosis in `/api/state` and status page | Yes |
-| Detect a local GPU; auto-disable GPU flag when none is found | Yes (read-only discovery) |
-| Scan or force-bind arbitrary non-MC processes | **No** (pure-JAR permission boundary) |
-| Use GPU compute for terrain/map generation (Vulkan/OpenCL) | **No** (no native GPU compute kernel inside a pure-Java JAR) |
-| Modify Windows power plans | **Never** |
+- **Minimum 2 logical cores per instance, normal cap 8**: `min-cores-per-instance=2` is enforced; `max-cores-per-instance=8` caps normal play. On tiny machines the floor degrades to 1 core per instance instead of starving an instance.
+- **Pre-generation boost**: detects Chunky via reflection (`ChunkyAPI.isRunning`) or new-chunk rate from `ChunkLoadEvent.isNewChunk()` (default threshold 1.5 chunks/s). While pre-generating the instance may use up to `pregen-max-cores-per-instance=0` (auto: whole MC pool minus other instances' floors); after the signal stops it keeps boosted cores for 15 s.
+- **Dynamic dedicated cores**: ownership is persisted in `core-ownership.properties`. Busy normal-play instances grow by at most +1 dedicated core per rebalance (capped at the normal maximum); pre-generation borrows temporarily and never permanently claims cores; sustained low utilization shrinks ownership back to the floor.
+- **Dynamic borrowing**: borrowing is considered only when `pool - activeInstances * minCores < activeInstances` (less than one spare core per instance after floors). Idle low-utilization neighbors may lend cores above 1, keeping their dedicated ownership.
+- **Oversubscription fallback**: reserved cores shrink dynamically so every active instance gets at least 1 core; when a new instance joins a full pool, floors are protected first and surplus dedicated cores are reclaimed; if instances outnumber logical cores, each gets at least 1 shared core in round-robin.
+- **Stability**: CPU usage uses process CPU-time delta + EWMA; scale-down requires low per-core utilization (<0.35) for 60 s; bind/rebalance logs are rate-limited to 30 s.
+- **Status page/API**: `http://127.0.0.1:18990/`, `/api/state`, `/api/health`; includes `ownedCores/ownedCount`, pre-generation state, topology and bottleneck diagnostics.
+- **GPU**: read-only detection only (`computeSupported=false`). No GPU compute kernels are bundled yet.
 
-## Features
+## Supported platforms
 
-- **One JAR, four loaders**: `plugin.yml` (Bukkit family), `fabric.mod.json`, `META-INF/mods.toml` (Forge variant), `META-INF/neoforge.mods.toml`.
-- **Multi-instance coordination**: every instance writes heartbeats (TPS, MSPT, CPU, heap, GC, topology, bottleneck, etc.) into a shared coordination directory; a `coordinator.lock` file lock elects one coordinator, which assigns non-overlapping logical-core masks to all live instances.
-- **Demand-based allocation with auto max**: `max-cores-per-instance` defaults to `0` (automatic: bounded only by the MC pool after reserving other instances' minimums). Lagging instances ask for the full available target; healthy instances request `ceil(smoothed CPU cores × headroom-factor)`; saturated instances only add one core rather than grabbing the whole pool; spare cores only go to instances actually above 85% utilization.
-- **Topology-aware affinity**: Linux detects physical cores and SMT siblings; allocation uses primary threads first across physical cores, then SMT sibling threads. `require-topology: true` skips affinity when topology is unknown.
-- **Server diagnostics**: heap used/max, GC pause ms/s, and a `bottleneck` classification (GC pressure / CPU saturation / single-thread-plugin-IO / healthy awaiting more cores / normal) exposed in `/api/state` and the status page.
-- **Self affinity**: Windows `SetProcessAffinityMask`; Linux `sched_setaffinity` over `/proc/self/task`; restored to full mask on stop / `paused`.
-- **Never touches power plans**.
-- **Status page / JSON API**: e.g. `http://127.0.0.1:18990/`, `/api/state`, `/api/health`.
-- **GPU discovery**: Windows registry `DriverDesc`, Linux `/sys/class/drm` and `/proc/driver/nvidia/gpus`, macOS `system_profiler`; virtual/remote display adapters are filtered out.
-
-## Supported versions
-
-| Loader / server | Versions | Entry point |
-| --- | --- | --- |
-| Paper / Spigot / Folia | 1.20 – 26.4.1 | `cn.mcfuyao.scheduler.bukkit.FuyaoServerSchedulerPlugin` |
-| Fabric | 1.20 – 26.4.1 | `cn.mcfuyao.scheduler.fabric.FuyaoFabricMod` (Fabric API recommended for tick/player events) |
-| Forge | 1.20 – 26.4.1 | `cn.mcfuyao.scheduler.forge.FuyaoForgeMod` (use the `-Forge` JAR) |
-| NeoForge | 20.5+ – 26.4.1 | `cn.mcfuyao.scheduler.neoforge.FuyaoNeoForgeMod` |
-
-Logical cores are counted as **logical processors** (e.g. 18 cores / 36 threads = 36 logical cores). Masks are capped at 64 logical cores per processor group.
+- Paper / Spigot / Folia 1.20–26.4.1
+- Fabric 1.20–26.4.1 (Fabric API recommended)
+- Forge 1.20–26.4.1 (use `-Forge` JAR)
+- NeoForge 20.5+–26.4.1
+- Linux: topology detection + hard affinity; Windows: hard affinity (topology detection not implemented, default `require-topology=true` skips binding); macOS: monitoring/allocation records only
+- Up to 64 logical cores
 
 ## Install
 
-- **Bukkit family**: place the JAR in `plugins/`; config is generated at `plugins/FuyaoServerScheduler/config.yml`.
-- **Fabric / NeoForge**: place `FuyaoServerScheduler-3.0.0.jar` in `mods/`; config is generated at `config/fuyaoserverscheduler.properties`.
-- **Forge**: place `FuyaoServerScheduler-Forge-3.0.0.jar` in `mods/`.
-- For multiple instances on one machine: give every instance a unique `instance-id` and point them at the **same** `coordination-dir`.
+- Paper/Spigot/Folia: put `FuyaoServerScheduler-3.0.6.jar` into `plugins/`
+- Fabric/NeoForge: put the universal JAR into `mods/`
+- Forge: put `FuyaoServerScheduler-Forge-3.0.6.jar` into `mods/`
+- For multi-instance hosts: set a unique `instance-id` per server and point every server at the same `coordination-dir`.
 
-Example (`config.yml`):
+## Configuration
 
-```yaml
-instance-id: "survival"
-mode: "enforce"
-coordination-dir: ""
-reserved-logical-cores: 2
-min-cores-per-instance: 1
-max-cores-per-instance: 0   # 0 = auto (no 8-core cap); >0 = explicit cap
-mc-lag-tps-threshold: 18.5
-mc-lag-mspt-threshold: 45.0
-headroom-factor: 1.5
-rebalance-seconds: 4
-heartbeat-seconds: 2
-stale-seconds: 10
-affinity-enabled: true
-require-topology: true
-gpu:
-  enabled: true
-http:
-  port: 18990
-  bind: "127.0.0.1"
-```
+See `config.yml` / `config.example.properties` for the full annotated list. Main keys: `reserved-logical-cores=2`, `min-cores-per-instance=2`, `max-cores-per-instance=8`, `pregen-max-cores-per-instance=0`, `pregen-boost-enabled=true`, `pregen-chunk-rate-threshold=1.5`, `pregen-hold-seconds=15`, `scale-down-delay-seconds=60`, `shrink-utilization-threshold=0.35`, `rebalance-seconds=4`, `heartbeat-seconds=2`, `stale-seconds=10`, `affinity-enabled=true`, `require-topology=true`.
 
-System-property overrides: `-Dfuyao.scheduler.config`, `.instanceId`, `.mode`, `.coordinationDir`, `.httpPort`.
+## Limitations
 
-## Build
+- Only controls the current MC JVM's own affinity.
+- CPU topology detection is implemented on Linux only.
+- macOS cannot hard-bind CPU affinity.
+- GPU section is detection-only; no GPU acceleration for world/chunk generation yet.
+- Fabric without Fabric API cannot read tick events (TPS stays 20 / MSPT 0).
 
-Windows (JDK 17+, PowerShell 7+):
+## Build & self-test
 
 ```powershell
 cd plugin
@@ -97,27 +58,9 @@ cd plugin
 .\build.ps1
 ```
 
-Linux (JDK 17+; defaults to `/usr/lib/jvm/java-21-openjdk-amd64/bin`, override with `JDK_BIN`):
-
 ```bash
 cd plugin
 bash ./build-linux.sh
 ```
 
-Outputs: `plugin/release/FuyaoServerScheduler-3.0.0.jar`, `plugin/release/FuyaoServerScheduler-Forge-3.0.0.jar`, `config.example.properties`, `config.example.yml`. The build runs `cn.mcfuyao.scheduler.core.SelfTest` automatically.
-
-The GitHub Actions workflow rebuilds and updates the `v3.0.0` Release when `plugin/` changes.
-
-## Limitations
-
-- No control over non-MC processes; `reserved-logical-cores` only keeps MC instances away from those cores.
-- Physical-core / SMT topology detection is currently Linux-only; Windows/macOS skip hard affinity by default (`require-topology: true`).
-- No real GPU compute acceleration; `gpu.computeSupported` is always `false`.
-- macOS has no hard-affinity path; allocation is recorded only.
-- Without Fabric API, Fabric falls back to no tick metrics (TPS 20 / MSPT 0) and only CPU-based allocation works.
-- Machines with more than 64 logical cores / multiple Windows processor groups need extra group handling.
-- The old `v1.1.3` `FuyaoScheduler.exe` is legacy and not part of v3.0.0.
-
-## License
-
-MIT. See `LICENSE`.
+Outputs `FuyaoServerScheduler-3.0.6.jar` and `FuyaoServerScheduler-Forge-3.0.6.jar` and runs `SelfTest`. Pushing changes under `plugin/` or the workflow to `main` builds and publishes the `v3.0.6` GitHub Release.
