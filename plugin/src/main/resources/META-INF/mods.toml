@@ -4,7 +4,7 @@ license="MIT"
 
 [[mods]]
 modId="fuyaoserverscheduler"
-version="3.0.0"
+version="3.0.6"
 displayName="Fuyao Server Scheduler"
 authors="Fuyao"
 description='''Cross-platform pure-JAR server scheduler for Minecraft 1.20-26.4.1: TPS/MSPT/CPU monitoring, local multi-instance coordinated self-affinity, and GPU detection. Windows/Linux/macOS; no external executable required.'''

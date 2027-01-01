@@ -1,4 +1,4 @@
-# FuyaoServerScheduler 3.0.0 · Paper/Spigot/Folia 配置
+# FuyaoServerScheduler 3.0.6 · Paper/Spigot/Folia 配置
 # 留空 instance-id 会自动生成 instance-<PID>；群服建议每服填写唯一值
 instance-id: ""
 mode: "enforce"
@@ -6,13 +6,25 @@ mode: "enforce"
 coordination-dir: ""
 # 为系统/非 MC 进程留出的逻辑核数（只是让 MC 实例不绑到这些核，不控制其它进程）
 reserved-logical-cores: 2
-min-cores-per-instance: 1
-# 0=自动（不设 8 核上限，按 MC 池扣掉其它实例保底后的可用核数动态决定）；>0 为显式上限
-max-cores-per-instance: 0
+min-cores-per-instance: 2
+# 平时（非跑图）每实例最多 8 逻辑核
+max-cores-per-instance: 8
+# 跑图/新区块生成时的每实例上限；0=自动，按 MC 池扣掉其它实例保底后的核数（可超过平时 8 核）
+pregen-max-cores-per-instance: 0
 # TPS 低于阈值或 MSPT 高于阈值时，该实例拉满到可用上限（auto 时即 MC 池扣除其它实例保底后的核数）
 mc-lag-tps-threshold: 18.5
 mc-lag-mspt-threshold: 45.0
 headroom-factor: 1.5
+# 低负载持续多少秒才允许缩核（防抖，避免短暂波动反复换核；0=立刻允许缩核）
+scale-down-delay-seconds: 60
+# 每核利用率低于此比例才算低负载
+shrink-utilization-threshold: 0.35
+# 跑图/新区块生成（Chunky 运行中或新区块速率达到阈值）时进入高核模式
+pregen-boost-enabled: true
+# 每秒新增区块数达到此值视为正在跑图（Chunky 任务运行时直接视为跑图）
+pregen-chunk-rate-threshold: 1.5
+# 跑图信号消失后继续保持高核模式的秒数
+pregen-hold-seconds: 15
 rebalance-seconds: 4
 heartbeat-seconds: 2
 stale-seconds: 10

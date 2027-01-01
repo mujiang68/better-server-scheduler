@@ -1,5 +1,5 @@
 name: FuyaoServerScheduler
-version: 3.0.0
+version: 3.0.6
 main: cn.mcfuyao.scheduler.bukkit.FuyaoServerSchedulerPlugin
 api-version: '1.20'
 folia-supported: true
