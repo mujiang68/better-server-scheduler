@@ -18,17 +18,30 @@ import java.util.Properties;
  * 不引用任何平台 API。
  */
 public final class SchedulerConfig {
-    public static final String VERSION = "3.0.0";
+    public static final String VERSION = "3.0.6";
 
     public final String instanceId;
     public final String mode;
     public final String coordinationDir;
     public final int reservedLogicalCores;
     public final int minCoresPerInstance;
+    /** 平时（非跑图）单实例最多使用多少逻辑核，默认 8。 */
     public final int maxCoresPerInstance;
+    /** 跑图/新区块生成时单实例上限；0=自动（不额外限制，按 MC 池扣掉其它实例保底后的核数）。 */
+    public final int pregenMaxCoresPerInstance;
     public final double lagTpsThreshold;
     public final double lagMsptThreshold;
     public final double headroomFactor;
+    /** 缩核前要求“每核利用率低于 shrinkUtilizationThreshold”持续多少秒，避免波动反复换核。 */
+    public final int scaleDownDelaySeconds;
+    /** 每核利用率低于此比例才算低负载（默认 0.35）。 */
+    public final double shrinkUtilizationThreshold;
+    /** 跑图/新区块生成时是否进入高核模式（默认 true）。 */
+    public final boolean pregenBoostEnabled;
+    /** 新区块生成速率达到多少 chunks/s 视为正在跑图（默认 1.5）。 */
+    public final double pregenChunkRateThreshold;
+    /** 跑图信号停止后保持高核模式多少秒（默认 15）。 */
+    public final int pregenHoldSeconds;
     public final int rebalanceSeconds;
     public final int heartbeatSeconds;
     public final int staleSeconds;
@@ -41,7 +54,10 @@ public final class SchedulerConfig {
 
     private SchedulerConfig(String instanceId, String mode, String coordinationDir,
                             int reservedLogicalCores, int minCoresPerInstance, int maxCoresPerInstance,
+                            int pregenMaxCoresPerInstance,
                             double lagTpsThreshold, double lagMsptThreshold, double headroomFactor,
+                            int scaleDownDelaySeconds, double shrinkUtilizationThreshold,
+                            boolean pregenBoostEnabled, double pregenChunkRateThreshold, int pregenHoldSeconds,
                             int rebalanceSeconds, int heartbeatSeconds, int staleSeconds,
                             boolean affinityEnabled, boolean requireTopology, boolean gpuEnabled,
                             int httpPort, String httpBind) {
@@ -59,14 +75,22 @@ public final class SchedulerConfig {
         }
         this.coordinationDir = dir;
         this.reservedLogicalCores = Math.max(0, reservedLogicalCores);
-        int min = Math.max(1, minCoresPerInstance);
-        // max <= 0 表示自动（不设人为上限，按 MC 池可用核数动态决定）
-        int max = maxCoresPerInstance <= 0 ? 0 : Math.max(min, maxCoresPerInstance);
+        // 强制每实例至少 2 个逻辑核；配置只能向上调大
+        int min = Math.max(2, minCoresPerInstance);
+        // 平时单实例默认最多 8 逻辑核；旧配置里的 0(自动) 也按默认 8 处理，跑图另走 pregen-max
+        int max = maxCoresPerInstance <= 0 ? 8 : Math.max(min, maxCoresPerInstance);
         this.minCoresPerInstance = min;
         this.maxCoresPerInstance = max;
+        // 跑图上限：0=自动（按 MC 池）；非 0 时不得小于平时上限
+        this.pregenMaxCoresPerInstance = pregenMaxCoresPerInstance <= 0 ? 0 : Math.max(max, pregenMaxCoresPerInstance);
         this.lagTpsThreshold = clampDouble(lagTpsThreshold, 0.1, 20.0, 18.5);
         this.lagMsptThreshold = clampDouble(lagMsptThreshold, 1.0, 60000.0, 45.0);
         this.headroomFactor = clampDouble(headroomFactor, 0.5, 8.0, 1.5);
+        this.scaleDownDelaySeconds = Math.max(0, Math.min(3600, scaleDownDelaySeconds));
+        this.shrinkUtilizationThreshold = clampDouble(shrinkUtilizationThreshold, 0.05, 0.95, 0.35);
+        this.pregenBoostEnabled = pregenBoostEnabled;
+        this.pregenChunkRateThreshold = clampDouble(pregenChunkRateThreshold, 0.05, 500.0, 1.5);
+        this.pregenHoldSeconds = Math.max(0, Math.min(600, pregenHoldSeconds));
         this.rebalanceSeconds = Math.max(1, Math.min(60, rebalanceSeconds));
         this.heartbeatSeconds = Math.max(1, Math.min(10, heartbeatSeconds));
         this.staleSeconds = Math.max(5, Math.min(120, staleSeconds));
@@ -91,11 +115,17 @@ public final class SchedulerConfig {
         String mode = map.getOrDefault("mode", "enforce");
         String dir = map.getOrDefault("coordinationdir", "");
         int reserved = parseInt(map.get("reservedlogicalcores"), parseInt(map.get("reservedcores"), 2));
-        int min = parseInt(map.get("mincoresperinstance"), parseInt(map.get("mincores"), 1));
-        int max = parseInt(map.get("maxcoresperinstance"), parseInt(map.get("maxcores"), 0));
+        int min = parseInt(map.get("mincoresperinstance"), parseInt(map.get("mincores"), 2));
+        int max = parseInt(map.get("maxcoresperinstance"), parseInt(map.get("maxcores"), 8));
+        int pregenMax = parseInt(map.get("pregenmaxcoresperinstance"), 0);
         double lagTps = parseDouble(map.get("mclagtpsthreshold"), parseDouble(map.get("lagtpsthreshold"), 18.5));
         double lagMspt = parseDouble(map.get("mclagmsptthreshold"), parseDouble(map.get("lagmsptthreshold"), 45.0));
         double headroom = parseDouble(map.get("headroomfactor"), 1.5);
+        int scaleDownDelay = parseInt(map.get("scaledowndelayseconds"), 60);
+        double shrinkThreshold = parseDouble(map.get("shrinkutilizationthreshold"), 0.35);
+        boolean pregenBoost = parseBool(map.get("pregenboostenabled"), true);
+        double pregenChunkRate = parseDouble(map.get("pregenchunkratethreshold"), 1.5);
+        int pregenHold = parseInt(map.get("pregenholdseconds"), 15);
         int rebalance = parseInt(map.get("rebalanceseconds"), 4);
         int heartbeat = parseInt(map.get("heartbeatseconds"), 2);
         int stale = parseInt(map.get("staleseconds"), 10);
@@ -104,7 +134,9 @@ public final class SchedulerConfig {
         boolean gpu = parseBool(map.get("gpuenabled"), true);
         int httpPort = parseInt(map.get("httpport"), 18990);
         String httpBind = map.getOrDefault("httpbind", "127.0.0.1");
-        return new SchedulerConfig(id, mode, dir, reserved, min, max, lagTps, lagMspt, headroom,
+        return new SchedulerConfig(id, mode, dir, reserved, min, max, pregenMax,
+                lagTps, lagMspt, headroom,
+                scaleDownDelay, shrinkThreshold, pregenBoost, pregenChunkRate, pregenHold,
                 rebalance, heartbeat, stale, affinity, requireTopology, gpu, httpPort, httpBind);
     }
 
@@ -146,12 +178,22 @@ public final class SchedulerConfig {
                     + "# 留空使用系统临时目录下的 fuyao-server-scheduler，多个服必须指向同一个目录才能互相协调\n"
                     + "coordination-dir=\n"
                     + "reserved-logical-cores=2\n"
-                    + "min-cores-per-instance=1\n"
-                    + "# 0=自动（不设 8 核上限；按 MC 池扣除其它实例保底后可用核数动态决定），>0 为显式上限\n"
-                    + "max-cores-per-instance=0\n"
+                    + "min-cores-per-instance=2\n"
+                    + "# 平时（非跑图）每实例最多逻辑核，默认 8\n"
+                    + "max-cores-per-instance=8\n"
+                    + "# 跑图/新区块生成时每实例上限，0=自动按 MC 池（可超过 8 核）\n"
+                    + "pregen-max-cores-per-instance=0\n"
                     + "mc-lag-tps-threshold=18.5\n"
                     + "mc-lag-mspt-threshold=45.0\n"
                     + "headroom-factor=1.5\n"
+                    + "# 低负载持续多少秒才缩核（防抖，0=立刻允许缩核）\n"
+                    + "scale-down-delay-seconds=60\n"
+                    + "# 每核利用率低于此比例才算低负载\n"
+                    + "shrink-utilization-threshold=0.35\n"
+                    + "# 跑图/新区块生成时进入高核模式（Chunky 运行中或新区块生成速率达到阈值）\n"
+                    + "pregen-boost-enabled=true\n"
+                    + "pregen-chunk-rate-threshold=1.5\n"
+                    + "pregen-hold-seconds=15\n"
                     + "rebalance-seconds=4\n"
                     + "heartbeat-seconds=2\n"
                     + "stale-seconds=10\n"

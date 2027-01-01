@@ -28,6 +28,8 @@ import java.util.Properties;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 
@@ -47,6 +49,7 @@ public final class ServerSchedulerCore {
     private final String instanceId;
     private final String safeId;
     private final IntSupplier playersSupplier;
+    private final BooleanSupplier chunkyRunningSupplier;
     private final MetricsCore metrics;
     private final Consumer<String> infoLog;
     private final Consumer<String> warnLog;
@@ -59,6 +62,11 @@ public final class ServerSchedulerCore {
     private final CpuTopology topology;
     private final ScheduledExecutorService executor;
     private final Map<String, Double> smoothed = new HashMap<>();
+    /** 每实例开始持续低负载的时间，用于缩核防抖。 */
+    private final Map<String, Long> lowUtilSince = new HashMap<>();
+    /** 每实例的专属核归属（协调者维护并落盘，重启/换协调者后继承，保证各服尽量固定跑自己的核）。 */
+    private final Map<String, List<Integer>> coreOwnership = new LinkedHashMap<>();
+    private String lastOwnershipSignature = "";
     private final long startedAtMs = System.currentTimeMillis();
 
     private volatile boolean running;
@@ -69,6 +77,8 @@ public final class ServerSchedulerCore {
     private long lastStatusLogMs;
     private int lastAppliedGeneration;
     private String lastAllocSignature = "";
+    private long lastAllocationLogMs;
+    private long lastBindLogMs;
     private StatusHttpServer httpServer;
     private long lastHttpAttemptMs;
     private boolean warnedApplyFail;
@@ -99,14 +109,33 @@ public final class ServerSchedulerCore {
     private long lastProcCpuNs = -1L;
     private long lastCpuSampleMs = -1L;
 
+    // 跑图/新区块生成检测状态（Chunky 运行中 或 ChunkLoadEvent(isNewChunk) 速率达到阈值）
+    private final AtomicLong chunkEvents = new AtomicLong();
+    private long lastChunkCount;
+    private long lastChunkSampleMs;
+    private double newChunkRate;
+    private double newChunkRateEwma;
+    private long lastChunkActivityMs;
+    private volatile boolean chunkyRunning;
+    private volatile boolean pregenActive;
+    private volatile String pregenSource = "off";
+
     public ServerSchedulerCore(SchedulerConfig cfg, String platform,
                                IntSupplier playersSupplier, MetricsCore.ExternalMetrics externalMetrics,
                                Consumer<String> infoLog, Consumer<String> warnLog) {
+        this(cfg, platform, playersSupplier, externalMetrics, infoLog, warnLog, null);
+    }
+
+    public ServerSchedulerCore(SchedulerConfig cfg, String platform,
+                               IntSupplier playersSupplier, MetricsCore.ExternalMetrics externalMetrics,
+                               Consumer<String> infoLog, Consumer<String> warnLog,
+                               BooleanSupplier chunkyRunningSupplier) {
         this.cfg = cfg;
         this.platform = platform == null ? "unknown" : platform;
         this.instanceId = cfg.instanceId;
         this.safeId = SchedulerConfig.safeFileName(instanceId);
         this.playersSupplier = playersSupplier == null ? () -> 0 : playersSupplier;
+        this.chunkyRunningSupplier = chunkyRunningSupplier;
         this.infoLog = infoLog == null ? s -> {} : infoLog;
         this.warnLog = warnLog == null ? s -> {} : warnLog;
         this.metrics = new MetricsCore(externalMetrics);
@@ -132,6 +161,9 @@ public final class ServerSchedulerCore {
     public void onTickStart() { metrics.onTickStart(); }
     public void onTickEnd() { metrics.onTickEnd(); }
     public void onTickEndOnly() { metrics.onTickEndOnly(); }
+
+    /** 服务端加载到新生成的区块时由平台监听器调用；只做原子计数，开销可忽略。 */
+    public void noteNewChunk() { chunkEvents.incrementAndGet(); }
 
     private void info(String msg) { infoLog.accept(LOG_PREFIX + msg); }
     private void warn(String msg) { warnLog.accept(LOG_PREFIX + "[WARN] " + msg); }
@@ -159,6 +191,7 @@ public final class ServerSchedulerCore {
             info("显卡检测：" + gpu.note);
         }
         updateSelfMetrics();
+        updatePregenState(System.currentTimeMillis());
         writeHeartbeat();
         executor.scheduleAtFixedRate(this::safeTick, 1L, 1L, TimeUnit.SECONDS);
     }
@@ -187,6 +220,7 @@ public final class ServerSchedulerCore {
     private void tick() {
         long now = System.currentTimeMillis();
         updateSelfMetrics();
+        updatePregenState(now);
         writeHeartbeat();
         boolean isCoordinator = tryBecomeCoordinator(now);
         if (isCoordinator) {
@@ -206,11 +240,12 @@ public final class ServerSchedulerCore {
                     + " MSPT=" + String.format(Locale.ROOT, "%.1f", mspt)
                     + " 自身CPU=" + String.format(Locale.ROOT, "%.2f", processCpuCores) + "核"
                     + " 分配=" + (assignedCoresText.isEmpty() ? "待分配" : assignedCount + "核[" + assignedCoresText + "]")
+                    + (pregenActive ? " 跑图=高核模式" : "")
                     + (coordinatorLock != null ? " 角色=协调者" : " 角色=成员"));
         }
     }
 
-    private void updateSelfMetrics() {
+    private synchronized void updateSelfMetrics() {
         double[] tm = metrics.snapshot();
         tps = tm[0];
         mspt = tm[1];
@@ -238,10 +273,11 @@ public final class ServerSchedulerCore {
         }
         long now = System.currentTimeMillis();
         double cores = -1.0;
+        // 只使用进程 CPU 时间的差分（Linux 上/Java 25 实测 getProcessCpuLoad() 会偶发报出 12/18/36 核这类离奇尖峰）。
         if (procCpuNs >= 0 && lastProcCpuNs >= 0 && lastCpuSampleMs > 0 && now > lastCpuSampleMs) {
             double deltaSec = (now - lastCpuSampleMs) / 1000.0;
-            double deltaNs = procCpuNs - lastProcCpuNs;
-            if (deltaSec > 0.1 && deltaNs >= 0) {
+            long deltaNs = procCpuNs - lastProcCpuNs;
+            if (deltaSec >= 0.25 && deltaNs >= 0) {
                 cores = (deltaNs / 1_000_000_000.0) / deltaSec;
             }
         }
@@ -249,11 +285,17 @@ public final class ServerSchedulerCore {
             lastProcCpuNs = procCpuNs;
             lastCpuSampleMs = now;
         }
-        if (pcLoad >= 0 && !Double.isNaN(pcLoad)) {
+        // 只有拿不到进程 CPU 时间（例如极端平台）才退回 getProcessCpuLoad
+        if (cores < 0 && procCpuNs < 0 && pcLoad >= 0 && !Double.isNaN(pcLoad)) {
             cores = pcLoad * PlatformInfo.logicalCores();
         }
         if (cores < 0) cores = 0;
         if (cores > PlatformInfo.logicalCores()) cores = PlatformInfo.logicalCores();
+        // 已经绑核时，进程的 CPU 物理上不可能长期超过已分配逻辑核；再兜底压掉异常单次尖峰
+        if (affinity.wasApplied() && assignedCount > 0) {
+            double cap = Math.min(PlatformInfo.logicalCores(), assignedCount + 0.25);
+            if (cores > cap) cores = cap;
+        }
         processCpuCores = cores;
         processCpuLoad = cores / Math.max(1, PlatformInfo.logicalCores());
         systemCpuLoad = (scLoad >= 0 && !Double.isNaN(scLoad)) ? Math.max(0, Math.min(1, scLoad)) : 0;
@@ -288,7 +330,56 @@ public final class ServerSchedulerCore {
         }
     }
 
+    /**
+     * 判定当前实例是否正在“跑图/大量生成新区块”：
+     * - Bukkit 平台通过反射询问 ChunkyAPI.isRunning(世界名)；
+     * - 所有平台只要平台入口把 ChunkLoadEvent(isNewChunk) 计数喂给 noteNewChunk()，
+     *   这里按每秒新区块速率判断（含短时保持，避免刚生成几块就来回切换）。
+     */
+    private synchronized void updatePregenState(long now) {
+        long cnt = chunkEvents.get();
+        if (lastChunkSampleMs <= 0) {
+            lastChunkSampleMs = now;
+            lastChunkCount = cnt;
+        }
+        double instRate = 0.0;
+        long dtMs = now - lastChunkSampleMs;
+        if (dtMs >= 200) {
+            long delta = Math.max(0L, cnt - lastChunkCount);
+            double dt = dtMs / 1000.0;
+            if (dt > 0.05) instRate = delta / dt;
+            newChunkRateEwma = newChunkRateEwma * 0.65 + instRate * 0.35;
+            if (delta > 0) lastChunkActivityMs = now;
+            lastChunkCount = cnt;
+            lastChunkSampleMs = now;
+        }
+        newChunkRate = instRate;
+        boolean chunky = false;
+        try {
+            chunky = chunkyRunningSupplier != null && chunkyRunningSupplier.getAsBoolean();
+        } catch (Throwable ignored) {
+        }
+        chunkyRunning = chunky;
+        if (chunky) lastChunkActivityMs = now;
+        boolean rateHit = instRate >= cfg.pregenChunkRateThreshold
+                || newChunkRateEwma >= cfg.pregenChunkRateThreshold;
+        boolean hold = lastChunkActivityMs > 0
+                && (now - lastChunkActivityMs) <= cfg.pregenHoldSeconds * 1000L;
+        boolean active = cfg.pregenBoostEnabled && (chunky || rateHit || (pregenActive && hold));
+        pregenSource = active ? (chunky ? "Chunky" : "新区块生成") : "off";
+        if (active != pregenActive) {
+            pregenActive = active;
+            if (active) {
+                info("检测到跑图/新区块生成（" + pregenSource + "，速率 "
+                        + String.format(Locale.ROOT, "%.2f", newChunkRate) + " 区块/秒）：切换高核模式");
+            } else {
+                info("跑图/新区块生成结束：恢复普通按需分配");
+            }
+        }
+    }
+
     private String bottleneck() {
+        if (pregenActive) return "跑图/新区块生成中（高核模式）";
         boolean lag = tps < cfg.lagTpsThreshold || mspt > cfg.lagMsptThreshold;
         double cpuPerCore = assignedCount > 0 ? processCpuCores / assignedCount : 0;
         if (lag) {
@@ -343,6 +434,11 @@ public final class ServerSchedulerCore {
         p.setProperty("heapMaxMb", String.valueOf(heapMaxMb));
         p.setProperty("gcPauseMsPerSec", format(gcPauseMsPerSec, 2));
         p.setProperty("bottleneck", bottleneck());
+        p.setProperty("pregenActive", String.valueOf(pregenActive));
+        p.setProperty("pregenSource", pregenSource == null ? "off" : pregenSource);
+        p.setProperty("chunkyRunning", String.valueOf(chunkyRunning));
+        p.setProperty("newChunkRate", format(newChunkRate, 3));
+        p.setProperty("newChunkRateEwma", format(newChunkRateEwma, 3));
         p.setProperty("coordinator", String.valueOf(coordinatorLock != null));
         p.setProperty("updatedAt", String.valueOf(System.currentTimeMillis()));
         writePropertiesAtomic(heartbeatFile, p);
@@ -362,6 +458,7 @@ public final class ServerSchedulerCore {
                 coordinatorLock = lock;
                 lastRebalanceMs = 0;
                 lastAllocSignature = "";
+                loadCoreOwnership();
                 info("成为本机协调者（协调目录：" + dataDir + "）");
                 return true;
             }
@@ -400,11 +497,23 @@ public final class ServerSchedulerCore {
 
         List<AllocationAlgorithm.NodeStats> raw = new ArrayList<>();
         for (NodeSnapshot n : active) {
-            raw.add(new AllocationAlgorithm.NodeStats(n.id, n.tps, n.mspt, n.cpuCores, n.assignedCount));
+            raw.add(new AllocationAlgorithm.NodeStats(n.id, n.tps, n.mspt, n.cpuCores, n.assignedCount, n.pregenActive));
         }
-        int poolForOrder = Math.max(1, total - Math.max(0, Math.min(total - 1, cfg.reservedLogicalCores)));
+        // 动态预留：小机器/实例多时不能把 MC 池挤到比活跃实例还少，至少每个实例留 1 个逻辑核
+        int activeCount = active.size();
+        int maxReserved = Math.max(0, total - Math.max(1, Math.min(activeCount, total)));
+        int cfgReserved = Math.max(0, Math.min(total - 1, cfg.reservedLogicalCores));
+        int effReserved = Math.min(cfgReserved, maxReserved);
+        int poolForOrder = Math.max(1, total - effReserved);
         List<Integer> poolOrder = topology.orderedPoolCpus(poolForOrder);
-        AllocationAlgorithm.Allocation alloc = AllocationAlgorithm.compute(raw, total, cfg.reservedLogicalCores, cfg, smoothed, poolOrder);
+        AllocationAlgorithm.Allocation alloc = AllocationAlgorithm.compute(raw, total, cfg.reservedLogicalCores, cfg, smoothed, poolOrder, lowUtilSince, now, coreOwnership);
+        // 更新专属核归属（只保留当前活跃实例；退出的实例其专属核自动回收到空闲池）
+        coreOwnership.clear();
+        for (NodeSnapshot n : active) {
+            List<Integer> owned = alloc.owned.get(n.id);
+            coreOwnership.put(n.id, owned == null ? new ArrayList<>() : new ArrayList<>(owned));
+        }
+        saveCoreOwnership(now);
 
         long gen = Math.max(now, lastAppliedGeneration + 1);
         StringBuilder sig = new StringBuilder();
@@ -420,6 +529,9 @@ public final class ServerSchedulerCore {
             p.setProperty("reservedLogical", String.valueOf(alloc.reservedLogical));
             p.setProperty("mcPoolSize", String.valueOf(alloc.mcPoolSize));
             p.setProperty("cores", joinInts(cpus));
+            List<Integer> ownedCpus = alloc.owned.getOrDefault(n.id, Collections.emptyList());
+            p.setProperty("ownedCores", joinInts(ownedCpus));
+            p.setProperty("ownedCount", String.valueOf(ownedCpus.size()));
             p.setProperty("maskHex", AffinityController.hex(mask));
             p.setProperty("coreCount", String.valueOf(count));
             p.setProperty("desiredCount", String.valueOf(alloc.desired.getOrDefault(n.id, 0)));
@@ -430,8 +542,11 @@ public final class ServerSchedulerCore {
         String s = sig.toString().trim();
         if (!s.equals(lastAllocSignature)) {
             lastAllocSignature = s;
-            info("协调分配: " + s + "（MC池 " + alloc.mcPoolSize + "/" + alloc.totalLogical
-                    + " 逻辑核，为系统/非MC预留 " + alloc.reservedLogical + " 逻辑核）");
+            if (now - lastAllocationLogMs >= 30_000L) {
+                lastAllocationLogMs = now;
+                info("协调分配: " + s + "（MC池 " + alloc.mcPoolSize + "/" + alloc.totalLogical
+                        + " 逻辑核，为系统/非MC预留 " + alloc.reservedLogical + " 逻辑核）");
+            }
         }
     }
 
@@ -496,7 +611,10 @@ public final class ServerSchedulerCore {
         if (ok) {
             warnedApplyFail = false;
             currentAffinityHex = maskHex;
-            info("绑核: " + instanceId + " -> " + count + " 逻辑核 [" + cores + "] (" + maskHex + ")");
+            if (System.currentTimeMillis() - lastBindLogMs >= 30_000L) {
+                lastBindLogMs = System.currentTimeMillis();
+                info("绑核: " + instanceId + " -> " + count + " 逻辑核 [" + cores + "] (" + maskHex + ")");
+            }
         } else if (!warnedApplyFail) {
             warnedApplyFail = true;
             warn("设置自身进程亲和性失败（可能无权限或平台限制），继续运行");
@@ -522,6 +640,63 @@ public final class ServerSchedulerCore {
 
     private Path assignmentFile(String id) {
         return dataDir.resolve("assign-" + SchedulerConfig.safeFileName(id) + ".properties");
+    }
+
+    private Path ownershipFile() {
+        return dataDir.resolve("core-ownership.properties");
+    }
+
+    private void loadCoreOwnership() {
+        coreOwnership.clear();
+        Properties p = readProperties(ownershipFile());
+        if (p != null) {
+            for (String key : p.stringPropertyNames()) {
+                if (!key.startsWith("owner.")) continue;
+                String id = key.substring("owner.".length());
+                if (id.isEmpty()) continue;
+                List<Integer> cpus = parseIntList(p.getProperty(key, ""));
+                if (!cpus.isEmpty()) coreOwnership.put(id, cpus);
+            }
+        }
+        lastOwnershipSignature = ownershipSignature();
+    }
+
+    private void saveCoreOwnership(long now) {
+        String sig = ownershipSignature();
+        if (sig.equals(lastOwnershipSignature)) return;
+        Properties p = new Properties();
+        p.setProperty("version", "1");
+        p.setProperty("updatedAt", String.valueOf(now));
+        List<String> ids = new ArrayList<>(coreOwnership.keySet());
+        Collections.sort(ids);
+        for (String id : ids) {
+            List<Integer> cpus = coreOwnership.get(id);
+            if (cpus != null && !cpus.isEmpty()) p.setProperty("owner." + id, joinInts(cpus));
+        }
+        writePropertiesAtomic(ownershipFile(), p);
+        lastOwnershipSignature = sig;
+    }
+
+    private String ownershipSignature() {
+        StringBuilder sb = new StringBuilder();
+        List<String> ids = new ArrayList<>(coreOwnership.keySet());
+        Collections.sort(ids);
+        for (String id : ids) {
+            sb.append(id).append('=').append(joinInts(coreOwnership.get(id))).append(';');
+        }
+        return sb.toString();
+    }
+
+    private static List<Integer> parseIntList(String s) {
+        List<Integer> list = new ArrayList<>();
+        if (s == null) return list;
+        for (String part : s.split(",")) {
+            try {
+                list.add(Integer.parseInt(part.trim()));
+            } catch (Throwable ignored) {
+            }
+        }
+        return list;
     }
 
     private List<NodeSnapshot> readActiveHeartbeats(long now) {
@@ -599,6 +774,9 @@ public final class ServerSchedulerCore {
         public boolean gpuAvailable;
         public String gpuAdapters = "";
         public boolean coordinator;
+        public boolean pregenActive;
+        public String pregenSource = "off";
+        public double newChunkRate;
         public long updatedAt;
 
         static NodeSnapshot from(Properties p) {
@@ -618,6 +796,9 @@ public final class ServerSchedulerCore {
             n.gpuAvailable = Boolean.parseBoolean(p.getProperty("gpuAvailable", "false"));
             n.gpuAdapters = p.getProperty("gpuAdapters", "");
             n.coordinator = Boolean.parseBoolean(p.getProperty("coordinator", "false"));
+            n.pregenActive = Boolean.parseBoolean(p.getProperty("pregenActive", "false"));
+            n.pregenSource = p.getProperty("pregenSource", "off");
+            n.newChunkRate = parseDouble(p.getProperty("newChunkRate"), 0);
             n.updatedAt = parseLong(p.getProperty("updatedAt"), 0);
             return n;
         }
@@ -632,6 +813,10 @@ public final class ServerSchedulerCore {
         for (NodeSnapshot n : active) total = Math.max(total, n.logicalCores);
         total = Math.max(1, Math.min(64, total));
         int reserved = Math.max(0, Math.min(total - 1, cfg.reservedLogicalCores));
+        if (!active.isEmpty()) {
+            int minPool = Math.min(active.size(), total);
+            if (total - reserved < minPool) reserved = Math.max(0, total - minPool);
+        }
         StringBuilder sb = new StringBuilder(2048);
         sb.append("{");
         field(sb, "ok", true).append(",");
@@ -670,6 +855,11 @@ public final class ServerSchedulerCore {
         num(sb, "heapMaxMb", heapMaxMb).append(",");
         num(sb, "gcPauseMsPerSec", round(gcPauseMsPerSec, 2)).append(",");
         field(sb, "bottleneck", bottleneck()).append(",");
+        field(sb, "pregenActive", pregenActive).append(",");
+        field(sb, "pregenSource", pregenSource == null ? "off" : pregenSource).append(",");
+        field(sb, "chunkyRunning", chunkyRunning).append(",");
+        num(sb, "newChunkRate", round(newChunkRate, 2)).append(",");
+        num(sb, "newChunkRateEwma", round(newChunkRateEwma, 2)).append(",");
         field(sb, "coordinator", coordinatorLock != null).append(",");
         field(sb, "coordinationDir", dataDir.toString()).append(",");
         sb.append("\"gpu\":{");
@@ -703,10 +893,16 @@ public final class ServerSchedulerCore {
             num(sb, "players", n.players).append(",");
             num(sb, "cpuCores", round(n.cpuCores, 2)).append(",");
             field(sb, "cores", cores).append(",");
+            String owned = ap == null ? "" : ap.getProperty("ownedCores", "");
+            field(sb, "ownedCores", owned).append(",");
+            num(sb, "ownedCount", ap == null ? 0 : parseInt(ap.getProperty("ownedCount"), 0)).append(",");
             field(sb, "maskHex", maskHex).append(",");
             num(sb, "coreCount", cnt).append(",");
             num(sb, "desiredCount", des).append(",");
             field(sb, "reason", reason).append(",");
+            field(sb, "pregenActive", n.pregenActive).append(",");
+            field(sb, "pregenSource", n.pregenSource).append(",");
+            num(sb, "newChunkRate", round(n.newChunkRate, 2)).append(",");
             num(sb, "ageSec", Math.max(0, (now - n.updatedAt) / 1000.0)).append(",");
             field(sb, "coordinator", n.coordinator).append(",");
             field(sb, "affinitySupported", n.affinitySupported).append(",");

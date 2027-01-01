@@ -34,8 +34,10 @@ public final class FuyaoServerSchedulerPlugin extends JavaPlugin {
                     },
                     this::readServerMetrics,
                     msg -> getLogger().info(msg),
-                    msg -> getLogger().warning(msg));
+                    msg -> getLogger().warning(msg),
+                    createChunkySupplier());
             this.core.start();
+            registerChunkListener();
             // Folia 用全局区域调度器；Spigot/Paper 用主线程 1 tick 任务估算；Paper 可走外部 TPS 接口。
             if (!scheduleFoliaTickEstimator()) {
                 try {
@@ -77,6 +79,71 @@ public final class FuyaoServerSchedulerPlugin extends JavaPlugin {
             try { core.stop(); } catch (Throwable ignored) {}
             core = null;
         }
+    }
+
+    /** 监听新区块生成（玩家探索新地形 / Chunky 预生成都会触发 isNewChunk）。 */
+    private void registerChunkListener() {
+        try {
+            Bukkit.getPluginManager().registerEvents(new org.bukkit.event.Listener() {
+                @org.bukkit.event.EventHandler
+                public void onChunkLoad(org.bukkit.event.world.ChunkLoadEvent event) {
+                    try {
+                        if (event.isNewChunk() && core != null) core.noteNewChunk();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, this);
+        } catch (Throwable t) {
+            getLogger().fine("无法注册 ChunkLoadEvent 跑图检测监听器：" + t.getMessage());
+        }
+    }
+
+    /** 反射接入 ChunkyAPI（Chunky 作为 Bukkit 服务注册）；延迟解析，防止本插件比 Chunky 先启用时永远拿不到。 */
+    private java.util.function.BooleanSupplier createChunkySupplier() {
+        final Object[] apiRef = new Object[1];
+        final Method[] isRunningRef = new Method[1];
+        final boolean[] logged = new boolean[1];
+        return () -> {
+            try {
+                if (apiRef[0] == null) {
+                    Class<?> apiClass = Class.forName("org.popcraft.chunky.api.ChunkyAPI");
+                    Object services = Bukkit.getServicesManager();
+                    Object api = null;
+                    try {
+                        Class<?> servicesClass = Class.forName("org.bukkit.plugin.ServicesManager");
+                        Method load = servicesClass.getMethod("load", Class.class);
+                        api = load.invoke(services, apiClass);
+                    } catch (Throwable ignored) {
+                    }
+                    if (api == null) {
+                        try {
+                            Class<?> servicesClass = Class.forName("org.bukkit.plugin.ServicesManager");
+                            Method getRegistration = servicesClass.getMethod("getRegistration", Class.class);
+                            Object reg = getRegistration.invoke(services, apiClass);
+                            if (reg != null) api = reg.getClass().getMethod("getProvider").invoke(reg);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (api == null) return false;
+                    apiRef[0] = api;
+                    isRunningRef[0] = apiClass.getMethod("isRunning", String.class);
+                    if (!logged[0]) {
+                        logged[0] = true;
+                        getLogger().info("已接入 ChunkyAPI：跑图任务运行时会自动切换高核模式");
+                    }
+                }
+                Object worlds = Bukkit.class.getMethod("getWorlds").invoke(null);
+                if (worlds instanceof java.util.List) {
+                    for (Object world : (java.util.List<?>) worlds) {
+                        Object worldName = world.getClass().getMethod("getName").invoke(world);
+                        Object r = isRunningRef[0].invoke(apiRef[0], worldName);
+                        if (r instanceof Boolean && (Boolean) r) return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
+        };
     }
 
     /** 返回 {tps, mspt}，接口不存在时返回 null，让核心回退到内部 tick 统计。 */
